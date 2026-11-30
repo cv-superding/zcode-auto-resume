@@ -1,120 +1,270 @@
 #!/usr/bin/env node
 /**
- * patch-retry-table.mjs — 给 ZCode 客户端的「Start Plan 繁忙」重试表打补丁
+ * ZCode 有界恢复补丁：Start Plan 退避表 + 0.18.0 临时上游错误分类。
+ * 不修改流重放保护、工具执行、权限或取消逻辑；不是无限自动续跑。
  *
- * 背景：Zcode 对免费 Start Plan（builtin:zai-start-plan / bigmodel-start-plan）
- * 的接入队列繁忙（admission busy）只重试 2 次（1s、2s）就判
- * 「当前自动重试已达到最大次数」并使回合失败（turn.failed）。
- * 该路径不触发任何钩子，auto-continue 插件无法介入，因此直接扩写
- * 客户端内置的重试延迟表：最多 9 次重试，总等待约 4 分钟。
- *
- * 用法：
- *   node patch-retry-table.mjs apply    # 应用补丁（幂等）
- *   node patch-retry-table.mjs revert   # 还原为官方原始表
- *   node patch-retry-table.mjs status   # 查看当前状态
- *
- * 注意：ZCode 升级会覆盖 zcode.cjs，升级后需重新执行 apply。
- * 原始文件备份为 zcode.cjs.bak（首次 apply 时自动创建）。
+ * node scripts/patch-retry-table.mjs status | apply | revert [--json]
+ * 路径：ZCODE_CJS_PATH / scripts/.local-paths.json 的 zcodeCjs / 常见安装位置。
+ * apply 创建带版本与内容摘要的独立备份；revert 校验当前文件，拒绝跨升级回退。
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
-// 可选的本地路径覆盖（不入库）：scripts/.local-paths.json -> { "zcodeCjs": "..." }
-function localOverride() {
+const DELAYS = [1000, 2000, 5000, 10000, 15000, 30000, 45000, ...Array(24).fill(60000)];
+const LEGACY_DELAYS = [1000, 2000, 5000, 10000, 15000, 30000, 45000, 60000, 60000, 60000];
+const HELPER = '__zcodeAutoResumeTransient018';
+const MARKER = '/*zcode-auto-resume:transient-018:v1*/';
+const END_MARKER = '/*zcode-auto-resume:transient-018:end*/';
+const ID = '[A-Za-z_$][\\w$]*';
+
+// 仅用于未知错误的最后兜底。现有业务码、HTTP、取消等分支仍然先执行。
+function __zcodeAutoResumeTransient018(error, message, statusCode) {
   try {
-    return JSON.parse(fs.readFileSync(new URL('./.local-paths.json', import.meta.url), 'utf8')).zcodeCjs;
+    const parts = [typeof message === 'string' ? message.slice(0, 2048) : ''];
+    let opaqueMagpieError = false;
+    const seen = new Set();
+    let current = error;
+    for (let depth = 0; current && depth < 5 && !seen.has(current); depth += 1) {
+      if (typeof current !== 'object' && typeof current !== 'function') break;
+      seen.add(current);
+      if (current.isRetryable === false || current.retryable === false || current.cancelled === true || current.aborted === true) return false;
+      // A generic openai_error is ambiguous: only the observed branded magpie form
+      // is a recovery candidate; existing native budgets still cap every attempt.
+      if (current.name === 'ProviderBusinessError' && current.code === 'PROVIDER_BUSINESS_ERROR'
+        && current.providerId === 'magpie' && /^openai_error$/i.test(String(current.providerMessage ?? current.message).trim())) opaqueMagpieError = true;
+      for (const code of [statusCode, current.statusCode, current.responseStatus, current.status]) {
+        const number = typeof code === 'number' ? code : /^\d{3}$/.test(String(code)) ? Number(code) : 0;
+        if (number >= 400 && number < 500 && number !== 408 && number !== 429) return false;
+      }
+      for (const key of ['name', 'message', 'providerMessage', 'statusMessage', 'responseBodySummary', 'code', 'providerCode', 'reason']) {
+        if (typeof current[key] === 'string') parts.push(current[key].slice(0, 2048));
+      }
+      current = current.cause;
+    }
+    const text = parts.join(' ');
+    if (/abort|cancel|unauthor|forbidden|auth(?:entication|orization)?[_ -]?(?:fail|error)|invalid.{0,24}(?:api[_ -]?key|credential)|quota|billing|payment|insufficient.{0,20}(?:balance|funds)|model.{0,20}not[_ -]?(?:found|exist)|unknown[_ -]?model|context.{0,20}(?:length|limit|exceed)|invalid[_ -]?request|policy[_ -]?(?:block|reject)|safety|content[_ -]?filter|认证|鉴权|余额不足|配额|上下文.{0,10}(?:超限|过长)|模型不存在|主动停止/i.test(text)) return false;
+    return opaqueMagpieError || /\b(?:upstream(?: service)? (?:is )?(?:temporarily unavailable|unavailable|overloaded)|service (?:is )?(?:temporarily unavailable|unavailable)|temporarily unavailable)\b|(?:当前)?系统繁忙|上游服务暂时不可用/i.test(text);
   } catch {
-    return undefined;
+    return false;
   }
 }
 
-const CANDIDATES = [
-  process.env.ZCODE_CJS_PATH,
-  localOverride(),
-  'C:\Program Files\ZCode\resources\glm\zcode.cjs',
-  path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs'),
-].filter(Boolean);
+const HELPER_SOURCE = `${MARKER}\n${__zcodeAutoResumeTransient018.toString()}\n${END_MARKER}\n`;
+const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// 版本自适应：定位「Start Plan 繁忙」重试表（特征：紧邻 start-plan provider 集合定义的 [1e3,2e3] 数组）
-// 0.16.x: M9r=[1e3,2e3]（1 处）；0.17.x: D3o/U3o=[1e3,2e3]（2 处）。不依赖变量名。
-// 10 档延迟：9 次重试，总等待约 228s
-// 7 档爬升 + 24 档 60s：重试窗口约 25 分钟（不含每次尝试自身的耗时）
-const PATCHED_TABLE = '[1e3,2e3,5e3,1e4,15e3,3e4,45e3,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4,6e4]';
+function functionBodyEnd(text, openBrace) {
+  let depth = 0;
+  let quote = '';
+  let escaped = false;
+  for (let i = openBrace; i < text.length; i += 1) {
+    const char = text[i];
+    const next = text[i + 1];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === quote) quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') { quote = char; continue; }
+    if (char === '/' && next === '/') {
+      const end = text.indexOf('\n', i + 2);
+      i = end < 0 ? text.length : end;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) throw new Error('分类器注释未闭合；未做修改');
+      i = end + 1;
+      continue;
+    }
+    if (char === '{') depth += 1;
+    else if (char === '}' && --depth === 0) return i + 1;
+  }
+  throw new Error('分类器函数体未闭合；未做修改');
+}
 
+function registeredFunction(text, registration) {
+  const matches = [...text.matchAll(new RegExp(`${ID}\\((${ID}),"${registration}"\\)`, 'g'))];
+  if (matches.length !== 1) throw new Error(`${registration}: 需要唯一注册，实际 ${matches.length} 处；未做修改`);
+  const name = matches[0][1];
+  const definitions = [...text.matchAll(new RegExp(`function ${escapeRegex(name)}\\(([^)]*)\\)\\{`, 'g'))];
+  if (definitions.length !== 1) throw new Error(`${registration}: 函数定义不唯一；未做修改`);
+  const definition = definitions[0];
+  const bodyEnd = functionBodyEnd(text, definition.index + definition[0].length - 1);
+  return { name, args: definition[1].split(','), start: definition.index, text: text.slice(definition.index, bodyEnd) };
+}
+
+function classifierEdits(text) {
+  if (text.includes(MARKER)) {
+    if (text.split(MARKER).length !== 2 || !text.includes(HELPER_SOURCE)) throw new Error('上游补丁标记与内容不一致；未做修改');
+    const ordinary = registeredFunction(text, 'classifyModelFailure');
+    const business = registeredFunction(text, 'classifyProviderBusinessFailure');
+    if (!ordinary.text.includes(`||${HELPER}(`) || !business.text.includes(`:${HELPER}(`)) throw new Error('上游补丁不完整；未做修改');
+    return { state: 'patched', edits: [] };
+  }
+  if (text.includes(HELPER)) throw new Error('发现未知版本上游补丁；未做修改');
+  const ordinary = registeredFunction(text, 'classifyModelFailure');
+  const business = registeredFunction(text, 'classifyProviderBusinessFailure');
+  const ordinaryPattern = new RegExp(`let (?<flag>${ID})=(?<marked>${ID})\\((?<error>${ID})\\);return\\{code:(?<codes>${ID})\\.ModelRequestFailed,message:\\k<flag>\\?"Provider marked the model request as retryable\\.":"Model request failed\\.",reason:\\k<flag>\\?(?<reasons>${ID})\\.ServerError:\\k<reasons>\\.Unknown,retryReason:\\k<flag>\\?(?<retryReasons>${ID})\\.ServerError:\\k<retryReasons>\\.NetworkError,retryable:\\k<flag>,retryAfterMs:(?<after>${ID}),statusCode:(?<status>${ID})\\}\\}\\s*$`);
+  const businessPattern = new RegExp(`:\\{code:(?<codes>${ID})\\.ModelRequestFailed,message:(?<message>${ID}),reason:(?<reasons>${ID})\\.Unknown,retryReason:(?<retry>${ID}),retryable:!1,retryAfterMs:(?<after>${ID}),statusCode:(?<status>${ID})\\}\\}\\s*$`);
+  const a = ordinary.text.match(ordinaryPattern);
+  const b = business.text.match(businessPattern);
+  if (!a || !b) throw new Error('0.18.0 分类器末尾特征不匹配；未做修改');
+  // 读取原有 retryReason 枚举，不依赖压缩后的变量名。
+  const retryEnum = business.text.match(new RegExp(`let ${escapeRegex(b.groups.retry)}=${escapeRegex(b.groups.status)}!==void 0&&${escapeRegex(b.groups.status)}>=500\\?(${ID})\\.ServerError:\\1\\.NetworkError;return `));
+  if (!retryEnum) throw new Error('业务分类器重试枚举特征不匹配；未做修改');
+  const ag = a.groups;
+  const bg = b.groups;
+  const ordinaryReplacement = a[0].replace(`${ag.marked}(${ag.error});`, `${ag.marked}(${ag.error})||${HELPER}(${ag.error},"",${ag.status});`);
+  const transient = `{code:${bg.codes}.ModelRequestFailed,message:${bg.message},reason:${bg.reasons}.ServerError,retryReason:${retryEnum[1]}.ServerError,retryable:!0,retryAfterMs:${bg.after},statusCode:${bg.status}}`;
+  const businessReplacement = `:${HELPER}(${business.args[0]},${bg.message},${bg.status})?${transient}${b[0]}`;
+  return { state: 'original', edits: [
+    { start: ordinary.start, end: ordinary.start, replacement: HELPER_SOURCE },
+    { start: ordinary.start + a.index, end: ordinary.start + a.index + a[0].length, replacement: ordinaryReplacement },
+    { start: business.start + b.index, end: business.start + b.index + b[0].length, replacement: businessReplacement },
+  ] };
+}
+
+export function inspectBundle(text, version) {
+  if (!/^0\.(16|17)\.\d+$/.test(version) && version !== '0.18.0') throw new Error(`不支持 ZCode ${version}；未做修改`);
+  const tables = [];
+  for (const match of text.matchAll(/([A-Za-z_$][\w$]*)=\[((?:\d+(?:e\d+)?)(?:,\d+(?:e\d+)?)+)\]/gi)) {
+    const values = match[2].split(',').map(Number);
+    if (values[0] !== 1000 || values[1] !== 2000) continue;
+    const context = text.slice(Math.max(0, match.index - 400), match.index + match[0].length + 400);
+    if (!/new Set\(\["(?:builtin|account):(?:bigmodel|zai)-start-plan"/.test(context)) continue;
+    const state = same(values, DELAYS) ? 'patched' : same(values, [1000, 2000]) || same(values, LEGACY_DELAYS) ? 'original' : 'unsupported';
+    tables.push({ start: match.index, end: match.index + match[0].length, name: match[1], state });
+  }
+  if (!tables.length || tables.length > 2 || tables.some((table) => table.state === 'unsupported')) throw new Error('Start Plan 重试表缺失、未知或匹配数量异常；未做修改');
+  const upstream = version === '0.18.0' ? classifierEdits(text) : { state: 'not-applicable', edits: [] };
+  return { version, tables, startPlan: tables.every((table) => table.state === 'patched') ? 'patched' : 'original', upstream };
+}
+
+export function patchBundle(text, version) {
+  const status = inspectBundle(text, version);
+  const edits = status.tables.filter((table) => table.state !== 'patched').map((table) => ({
+    start: table.start, end: table.end, replacement: `${table.name}=${JSON.stringify(DELAYS)}`,
+  })).concat(status.upstream.edits);
+  let patched = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) patched = patched.slice(0, edit.start) + edit.replacement + patched.slice(edit.end);
+  inspectBundle(patched, version);
+  return { text: patched, status, changes: edits.length };
+}
 
 function locate() {
-  for (const file of CANDIDATES) {
-    if (fs.existsSync(file)) return file;
+  if (process.env.ZCODE_CJS_PATH) {
+    if (!fs.existsSync(process.env.ZCODE_CJS_PATH)) throw new Error('ZCODE_CJS_PATH 指定的文件不存在；未做修改');
+    return path.resolve(process.env.ZCODE_CJS_PATH);
   }
-  throw new Error('未找到 zcode.cjs，可用 ZCODE_CJS_PATH 环境变量或 scripts/.local-paths.json 指定路径');
+  let local = {};
+  try { local = JSON.parse(fs.readFileSync(new URL('./.local-paths.json', import.meta.url), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw new Error('scripts/.local-paths.json 无法解析；未做修改'); }
+  const candidates = [local.zcodeCjs,
+    path.join(process.env.ProgramFiles || 'C:/Program Files', 'ZCode', 'resources', 'glm', 'zcode.cjs'),
+    path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs'),
+  ].filter(Boolean);
+  const file = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!file) throw new Error('未找到 zcode.cjs；用 ZCODE_CJS_PATH 或 scripts/.local-paths.json 指定路径');
+  return path.resolve(file);
 }
 
-function findTables(text) {
-  // 匹配 <var>=[1e3,2e3]，且其前 200 字符内出现 start-plan 集合定义，避免误伤无关代码
-  const out = [];
-  const re = /([\w$]+)=\[(?:1e3,2e3|1000,2000)[^\]]*\]/g;
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    const ctx = text.slice(Math.max(0, m.index - 400), m.index + 400);
-    if (ctx.includes('start-plan')) out.push({ start: m.index, end: m.index + m[0].length, full: m[0] });
-  }
-  return out;
+function readVersion(file) {
+  const result = spawnSync(process.execPath, [file, '--version'], {
+    encoding: 'utf8', timeout: 20000, maxBuffer: 16384,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  const version = result.stdout?.trim();
+  if (result.status !== 0 || !/^\d+\.\d+\.\d+$/.test(version || '')) throw new Error('无法确认客户端版本；未做修改');
+  return version;
 }
 
-function status(file) {
-  const text = fs.readFileSync(file, 'utf8');
-  const tables = findTables(text);
-  if (tables.length === 0) return { state: 'not-found', tables };
-  const expected = /\[(?:1e3,2e3,5e3,1e4,15e3,3e4,45e3(?:,6e4){24}|1000,2000,5000,10000,15000,30000,45000(?:,60000){24})\]/;
-  const patched = tables.filter((x) => expected.test(x.full));
-  return { state: patched.length === tables.length ? 'patched' : 'original', tables };
+function atomicWrite(file, bytes, mode) {
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(temp, bytes, { flag: 'wx', mode });
+    fs.renameSync(temp, file);
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp);
+  }
 }
 
-function applyPatch(file) {
-  const backup = file + '.bak';
-  let text = fs.readFileSync(file, 'utf8');
-  const tables = findTables(text);
-  if (tables.length === 0) {
-    console.error('未在 zcode.cjs 中找到 Start Plan 重试表（可能版本更新再次改变了代码），未做修改');
-    process.exit(1);
+function withPatchLock(file, action) {
+  const lock = `${file}.auto-resume.lock`;
+  let fd;
+  try {
+    fd = fs.openSync(lock, 'wx');
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error('另一个补丁操作正在运行，或存在遗留锁；确认没有补丁进程后删除 .auto-resume.lock 再试');
+    throw error;
   }
-  if (!fs.existsSync(backup)) {
-    fs.copyFileSync(file, backup);
-    console.log('已备份原文件 ->', backup);
+  try {
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+    return action();
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
   }
-  // 从后往前替换，避免偏移失效
-  let count = 0;
-  for (let i = tables.length - 1; i >= 0; i -= 1) {
-    const x = tables[i];
-    text = text.slice(0, x.start) + x.full.slice(0, x.full.indexOf('[')) + PATCHED_TABLE + text.slice(x.end);
-    count += 1;
-  }
-  fs.writeFileSync(file, text);
-  console.log(`已扩写 ${count} 处重试表 -> 31 档（7 档爬升 + 24 档 60s，重试窗口约 26 分钟）`);
-  console.log('重启 ZCode 后生效');
 }
 
-const command = process.argv[2] || 'status';
-const file = locate();
+function revertBundle(file, manifestPath) {
+  const initialHash = digest(fs.readFileSync(file));
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (initialHash !== manifest.patchedHash) throw new Error('客户端文件已变化（可能升级）；拒绝用过期备份还原');
+  if (path.basename(manifest.backup) !== manifest.backup) throw new Error('备份路径无效；未做修改');
+  const original = fs.readFileSync(path.join(path.dirname(file), manifest.backup));
+  if (digest(original) !== manifest.originalHash) throw new Error('备份校验失败；未做修改');
+  if (digest(fs.readFileSync(file)) !== initialHash) throw new Error('客户端文件在回退期间变化；未做修改');
+  atomicWrite(file, original, fs.statSync(file).mode);
+  console.log('已恢复本次 apply 前的客户端文件；重启 ZCode 后生效（旧补丁如原本存在也会保留）');
+}
 
-if (command === 'status') {
-  console.log(`zcode.cjs: ${file}`);
-  const s = status(file);
-  console.log(`重试表: ${s.state}（找到 ${s.tables.length} 处）`);
-} else if (command === 'apply') {
-  const s = status(file);
-  if (s.state === 'patched') console.log('已是补丁状态，无需重复应用');
-  else if (s.state === 'original' || s.state === 'not-found') applyPatch(file);
-} else if (command === 'revert') {
-  const backup = file + '.bak';
-  if (!fs.existsSync(backup)) {
-    console.error('未找到备份文件', backup);
-    process.exit(1);
+function applyBundle(file, manifestPath) {
+  const bytes = fs.readFileSync(file);
+  const hash = digest(bytes);
+  const version = readVersion(file);
+  const result = patchBundle(bytes.toString('utf8'), version);
+  if (result.changes === 0) {
+    console.log('已是补丁状态，无需重复应用');
+    return;
   }
-  fs.copyFileSync(backup, file);
-  console.log('已还原为官方原始 zcode.cjs，重启 ZCode 后生效');
-} else {
-  console.error('用法: node patch-retry-table.mjs apply | revert | status');
-  process.exit(1);
+  const backup = `${file}.auto-resume-${version}-${hash.slice(0, 12)}.bak`;
+  if (fs.existsSync(backup)) {
+    if (digest(fs.readFileSync(backup)) !== hash) throw new Error('已有备份内容不匹配；未做修改');
+  } else fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+  const manifest = { version, backup: path.basename(backup), originalHash: hash, patchedHash: digest(result.text) };
+  atomicWrite(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  if (digest(fs.readFileSync(file)) !== hash) throw new Error('客户端文件在操作期间变化；未做修改');
+  atomicWrite(file, result.text, fs.statSync(file).mode);
+  console.log(`已应用 ${result.changes} 处修改；Start Plan 31 档；upstream classifier: ${version === '0.18.0' ? 'patched' : 'not-applicable'}`);
+  console.log('已保存独立版本备份。完全退出 ZCode（含托盘）后重新打开；不会重启或重提正在运行的任务。');
+}
+
+function main() {
+  const command = process.argv[2] || 'status';
+  if (!['status', 'apply', 'revert'].includes(command)) throw new Error('用法: node scripts/patch-retry-table.mjs status | apply | revert [--json]');
+  const file = locate();
+  const manifestPath = `${file}.auto-resume-recovery.json`;
+  if (command === 'revert') return withPatchLock(file, () => revertBundle(file, manifestPath));
+  if (command === 'apply') return withPatchLock(file, () => applyBundle(file, manifestPath));
+
+  const version = readVersion(file);
+  const status = inspectBundle(fs.readFileSync(file, 'utf8'), version);
+  if (process.argv.includes('--json')) console.log(JSON.stringify({ version, startPlan: status.startPlan, tableCount: status.tables.length, upstream: status.upstream.state }));
+  else {
+    console.log(`ZCode ${version}: ${file}`);
+    console.log(`Start Plan: ${status.startPlan}（${status.tables.length} 处；31 档，总延迟 1548 秒，另加请求耗时）`);
+    console.log(`upstream classifier: ${status.upstream.state}（仅 0.18.0；保留原生流重放保护）`);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try { main(); }
+  catch (error) { console.error(error.message); process.exitCode = 1; }
 }
