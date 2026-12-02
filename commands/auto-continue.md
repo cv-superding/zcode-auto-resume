@@ -1,6 +1,6 @@
 ---
-description: 控制 auto-continue 插件：开关、暂停时长、状态、自定义继续消息
-argument-hint: "[on | off [时长] | pause [时长] | resume | status | msg <文本> | msg clear]"
+description: 控制纯插件 auto-continue：Stop 与子任务重试协议、开关、暂停、独立预算、重置、自定义消息
+argument-hint: "[on | off [时长] | pause [时长] | resume | status | reset | child-status | child-reset | child on|off | msg <文本> | msg clear]"
 ---
 
 AUTOCONTINUE_DIRECT: $ARGUMENTS

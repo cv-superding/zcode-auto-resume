@@ -1,156 +1,269 @@
 <p align="center">
-  <picture>
-    <img src="docs/banner.svg" alt="zcode-auto-resume" width="100%">
-  </picture>
+  <picture><img src="docs/banner.svg" alt="zcode-auto-resume" width="100%"></picture>
 </p>
 
 <h2 align="center">zcode-auto-resume</h2>
 
-<p align="center">
-  <em>ZCode plugin — only when the Stop hook runs, it detects transient-error text, truncated or empty replies and attempts to continue.</em>
-</p>
+<p align="center"><em>Pure ZCode plugin: Stop content recovery plus a bounded retry protocol for visible child-agent failures. No client modification.</em></p>
+
+<p align="center"><a href="README.md">中文</a> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <a href="README.md">中文</a> · <a href="README.en.md">English</a>
-</p>
-
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-65a30d" alt="license MIT"></a>
-  <img src="https://img.shields.io/badge/ZCode-%E2%89%A50.16-2b6cb0" alt="ZCode >=0.16">
-  <img src="https://img.shields.io/badge/hooks-Stop%20%C2%B7%20UserPromptSubmit-d97706" alt="hooks">
-  <img src="https://img.shields.io/badge/commands-%2Fauto--continue-7c3aed" alt="commands">
-  <img src="https://img.shields.io/badge/node-%E2%89%A518-339933?logo=nodedotjs&logoColor=fff" alt="node >=18">
-  <img src="https://img.shields.io/badge/dependencies-zero-0891b2" alt="zero dependencies">
-  <a href="https://github.com/cv-superding/zcode-auto-resume/releases"><img src="https://img.shields.io/github/v/release/cv-superding/zcode-auto-resume?color=eab308" alt="release"></a>
-  <img src="https://img.shields.io/badge/status-unofficial%20%C2%B7%20use%20at%20your%20own%20risk-d64545" alt="status unofficial">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-65a30d" alt="MIT"></a>
+  <img src="https://img.shields.io/badge/node-%E2%89%A518-339933?logo=nodedotjs&logoColor=fff" alt="Node >=18">
+  <img src="https://img.shields.io/badge/dependencies-zero-0891b2" alt="No third-party runtime dependencies">
+  <img src="https://img.shields.io/badge/hooks-5%20events-d97706" alt="Five hook events">
   <a href="https://github.com/cv-superding/zcode-auto-resume/pulls"><img src="https://img.shields.io/badge/PRs-welcome-23a582" alt="PRs welcome"></a>
 </p>
 
----
+For interruptions such as “system busy”, rate limits and request timeouts, this plugin attempts recovery **when ZCode actually runs a supported hook**. It also tracks a separate retry budget for visible child-task failures.
 
-For error text such as "**The system is busy. Switch models, upgrade your account, or try again later.**", the plugin attempts to inject a continuation after backoff and guards, but only when the Stop hook actually runs and receives matching content. **A model request that ends in `turn.failed` does not run Stop, so the plugin cannot take over.** The optional client patch has a separate, limited scope described below; neither recovery nor task completion is guaranteed. Inspired by [dsh-auto-continue](https://github.com/HsiangNianian/dsh-auto-continue), rebuilt on the ZCode Hooks contract with field-tested details from [dustinmoon78/zcode-auto-continue](https://github.com/dustinmoon78/zcode-auto-continue) and [chr431/zcode-plugin-auto-continue](https://github.com/chr431/zcode-plugin-auto-continue).
+**Two important distinctions:**
 
-<p align="center">
-  <img src="docs/demo.png" alt="Illustrated UI / demo with log excerpts, not a native client screenshot" width="100%">
-</p>
+- **Stop path:** classifies transient-error text, truncated output or an empty response received when the turn ends, then asks the model to continue after backoff.
+- **Child-task path:** recognizes failures surfaced by Agent / Task / SendMessage hooks, waits **5 / 10 / 15 / 20 / 25 seconds by default, for up to five retries excluding the initial call**, then injects context asking the parent model to continue the same task. **The plugin waits and emits an instruction; it does not natively resubmit the tool call.**
 
-`docs/demo.png` is an illustrated UI / demo with log excerpts, **not a native client screenshot or evidence of end-to-end failure recovery**.
+Installing this plugin does not write to `zcode.cjs` or `app.asar`, install a proxy, or modify endpoints, network settings or native tool inputs. A `turn.failed` that bypasses hooks may still require a manual “continue”.
 
-## What it does
+## Contents
 
-The following applies only when **Stop actually runs and receives recognizable content**, not to model `turn.failed`:
+- [Features and limits](#features-and-limits)
+- [Install and update](#install-and-update)
+- [Control commands](#control-commands)
+- [Child-agent retry protocol](#child-agent-retry-protocol)
+- [Configuration](#configuration)
+- [State, privacy and concurrency](#state-privacy-and-concurrency)
+- [Troubleshooting](#troubleshooting)
+- [Development and verification](#development-and-verification)
+- [Historical patches and native goal mode](#historical-patches-and-native-goal-mode)
+
+## Features and limits
+
+### Stop: recovery from turn-ending content
+
+This path applies only when **Stop actually runs and receives recognizable content**:
 
 | Situation | Behavior |
 | --- | --- |
-| System busy / 429 / 5xx / overloaded text | ⏳ **Attempt to continue** after adaptive backoff |
-| Timeout / network error / dropped-connection text | ⏳ Attempt to continue |
-| Truncated reply (unclosed code fence, trailing ellipsis) | ✂️ Attempt to resume with "continue output, don't repeat" |
-| Empty response | 🔁 Attempt to retry with "please reply normally" |
-| Auth failure / no balance / unknown model / context overflow | 🛑 Give up (retrying won't help) |
-| Normal completion / user-initiated stop | ✅ Hands off, retry counters reset |
+| System busy, 429, 5xx or overloaded text | Request continuation after adaptive backoff |
+| Timeout, network error or dropped connection text | Request continuation when classified as transient |
+| Truncated reply, e.g. unclosed code fence or dangling ending | Inject “continue without repeating” instructions |
+| Empty reply | Inject a recovery instruction |
+| Matching permanent errors such as authentication, balance, model-not-found or context overflow | Do not continue |
+| Normal response | No intervention; existing counters may reset |
 
-**Recovery mechanisms within the Stop path:** permanent-error identification · adaptive backoff (10s→20s→40s… capped at 60s) · retry cap and loop guard · double false-positive protection (long messages must end with an error banner + keyword coverage threshold + user-discussion detection) · dual field-name compatibility (ZCode camelCase / Claude Code snake_case) · logging and debug dumps.
+Default Stop backoff is 10 → 20 → 40 → 60 seconds, capped at 60 seconds. The plugin-side attempt cap defaults to 8 and also has repeated-error, long-message coverage and false-positive guards. **The client enforces its own consecutive Stop-block limit; the plugin setting does not guarantee the client will run that many turns.**
 
-### Recovery flow
+<p align="center"><img src="docs/demo.png" alt="Illustrated UI with log excerpts, not a native client screenshot" width="100%"></p>
 
-<p align="center">
-  <img src="docs/recovery-flow.png" alt="zcode-auto-resume recovery flow" width="100%">
-</p>
+`docs/demo.png` is illustrative, not a native client screenshot or end-to-end recovery evidence.
 
-Only when Stop actually runs does it collect and classify content: matching transient-error text, truncated or empty replies pass through backoff and guards before a continuation is attempted; permanent errors and exhausted budgets are released. This diagram describes the Stop path, not recovery from model `turn.failed` or a measured recovery result. The diagram was generated by [archify](https://github.com/tt-a1i/archify) and passed showcase-level validation — interactive version at [docs/recovery-flow.html](docs/recovery-flow.html), authored spec at [docs/recovery-flow.workflow.json](docs/recovery-flow.workflow.json).
+<p align="center"><img src="docs/recovery-flow.png" alt="Stop recovery flow illustration" width="100%"></p>
 
-## Install
+The existing [interactive flow](docs/recovery-flow.html) and its [authoring specification](docs/recovery-flow.workflow.json) describe the **Stop path**, not the new child path or measured `turn.failed` recovery.
 
-Requires local `node` ≥ 18 on PATH.
+### Child tasks: retry instructions for visible failures
 
-> [!TIP]
-> **Easiest install (beginners)**: paste this straight into ZCode and let it handle everything:
->
-> ```text
-> Please install this plugin for me: https://github.com/cv-superding/zcode-auto-resume
-> ```
+| Event or result | Plugin behavior |
+| --- | --- |
+| Agent / Task / SendMessage failure reaches a hook with a stable call ID | Track an independent budget, wait, then ask the parent model to retry |
+| Unknown provider, quota or authentication tool error | Not filtered through Stop’s permanent-error rules; still subject to child budget and explicit cancellation guards |
+| `accepted` / `queued` / `running` / `started` | Not considered child completion; does not reset budget |
+| Explicit `completed` / `succeeded` | End the chain, cancel pending instructions and reset its budget |
+| Only `success: true` or successful tool invocation | Not enough evidence to declare child completion |
+| User cancellation, explicit permission refusal or an explicit busy signal | Veto that chain; emit no retry instruction |
+| Duplicate event, missing stable ID or ambiguous identity | Deduplicate or conservatively ignore |
+| Parent receives a background FAILED message without a tool-hook event | Depends on the parent following policy; plugin does not automatically time or account for it |
+| Native terminal failure bypasses hooks entirely | No direct plugin takeover interface |
 
-Manual steps:
+## Install and update
 
-1. ZCode → **Settings → Plugin Management → Discover**, click **+** to add a marketplace from **GitHub repo** `cv-superding/zcode-auto-resume` (or pick **local directory** after downloading).
-2. Install and enable `zcode-auto-resume`, restart your session.
-3. Type `/auto-continue status` — "running" confirms the status command and control path work, not end-to-end failure recovery.
+Requires local `node` ≥ 18 on PATH. Child-hook output was checked against **ZCode 0.18.3**; the older Stop-contract reference is based on 0.16.x. For other versions, check plugin details and actual hook records instead of assuming identical compatibility.
 
-## /auto-continue command
+### Install through ZCode plugin management
 
-Intercepted directly by the UserPromptSubmit hook — **no model call, zero tokens**:
+1. Open **Settings → Plugin Management → Discover**.
+2. Add the GitHub marketplace repository **`cv-superding/zcode-auto-resume`**.
+3. Install and enable `zcode-auto-resume`, or download the repository and install it from a local directory.
+4. Reload the plugin or start/resume a session as prompted by the client so the new registrations are read. The plugin does not quit or restart ZCode itself.
+5. Run `/auto-continue status` and `/auto-continue child-status` to inspect switches, policy and state.
+
+You can also ask ZCode directly:
+
+```text
+Please install this plugin-only package: https://github.com/cv-superding/zcode-auto-resume
+Install the plugin only; do not run any client patch apply scripts.
+```
+
+To update, refresh the marketplace and update/reinstall using the supported client flow. **Source changes, cache changes, a running process loading the plugin, and successful recovery from a real failure are separate verification levels.** “Running” in `status` or green hook timing shows the control/hook path ran; it does not prove the model resubmitted work.
+
+A local copy must retain `.zcode-plugin/`, `commands/`, `hooks/` and the relative paths for `lib/child-retry.mjs` and `lib/child-hook.mjs`. Copying only the hook file will fail because its modules are missing. Do not overwrite plugin-data configuration or state when updating files.
+
+## Control commands
+
+The `UserPromptSubmit` hook intercepts these commands directly; when interception succeeds, that command does not call the model. Ordinary prompts may still receive policy context, so the entire plugin is not “zero tokens”.
 
 | Command | Effect |
 | --- | --- |
-| `/auto-continue status` | Run state, session counters, custom message |
-| `/auto-continue on` / `off [duration]` | Toggle; timed expiry auto-resumes (`45s / 30m / 2h / 1d`, bare numbers = minutes) |
-| `/auto-continue msg <text>` | Custom continuation with `{count}` `{remaining}` `{message}` placeholders; `msg clear` resets |
+| `/auto-continue status` | Child policy and records, separate Stop counters, custom message and legacy terminal compatibility info |
+| `/auto-continue on` / `resume` | Enable the global runtime toggle and clear pause; old waits are not revived |
+| `/auto-continue off` | Disable the global toggle and cancel child waits |
+| `/auto-continue off 30m` / `pause 30m` | Pause for a duration, then resume; old waits are not revived |
+| `/auto-continue pause` | Without a duration, turn off until manually resumed |
+| `/auto-continue reset` | Reset Stop and child budgets and issue cancellation signals; preserve the current toggle |
+| `/auto-continue child-status` | Show only child policy, budget, waits and instruction status |
+| `/auto-continue child-reset` | Reset only child budgets and cancel waits; preserve Stop counters and chain registrations |
+| `/auto-continue child on` / `child off` | Toggle only child policy; does not replenish budget or revive old waits |
+| `/auto-continue msg <text>` | Set a Stop continuation template; supports `{count}`, `{maxRetries}`, `{remaining}`, `{message}` |
+| `/auto-continue msg clear` | Restore the default Stop continuation template |
+| `/auto-continue help` | Show command usage |
 
-## Known limits & client patches
+Durations accept `45s / 30m / 2h / 1d`; bare numbers mean minutes. An explicit config-level disable still applies; `on` does not rewrite the config file.
 
-A model request that ends in `turn.failed` does not run the plugin's Stop hook, so the plugin cannot inject a continuation on that path. The optional [`scripts/patch-retry-table.mjs`](scripts/patch-retry-table.mjs) changes client-side retry logic, with strictly versioned support:
-
-- **`0.16.x` and `0.17.x`**: Start Plan retry-table changes only.
-- **Exact version `0.18.0`**: the Start Plan table plus terminal fallbacks in `classifyModelFailure` and `classifyProviderBusinessFailure`. This does not imply support for other `0.18.x` versions.
-- **Unknown versions or ambiguous signature matches refuse writes** rather than forcing a patch.
-
-**The Start Plan table** has 31 backoff delays (7 escalating + 24 × 60s), totaling **1548 seconds (~25.8 minutes)**, excluding request duration. It applies only to a provider-specific admission-busy path, not all failures, and guarantees neither admission, recovery nor task completion.
-
-**The `0.18.0` classifier fallbacks** keep existing permanent-error, cancellation, manual-stop handling and preceding native decisions first. Narrow upstream temporary-unavailable wording becomes a native recovery candidate; a matching error with the exact `magpie` branding, type `ProviderBusinessError`, `code` `PROVIDER_BUSINESS_ERROR` and `providerMessage ?? message` equal to exactly `openai_error` after trimming whitespace (case-insensitive) is also a bounded recovery candidate. **This is not proof that the error is transient**; generic `openai_error` or another provider is not covered by that match. Classifier candidates use the **original native retry budgets, not the ~26-minute Start Plan table**.
-
-Stream boundaries, cancellation, committed tools and the anchored-recovery budget remain unchanged. **A zero-output, boundary-protected failure can still remain terminal.** There is no external watchdog sending "continue" after arbitrary failures.
-
-The script supports `apply/status/revert`; `--json` produces JSON only for `status`. Although `apply/revert` accept the flag, they still print human-readable text. From the repository root:
+The CLI uses the same control logic. Run it from the plugin root, with `ZCODE_PLUGIN_DATA` pointing at the installation’s actual data directory; otherwise it uses a separate default directory:
 
 ```bash
-node scripts/patch-retry-table.mjs status   # inspect; optionally append --json
-node scripts/patch-retry-table.mjs apply    # apply
-node scripts/patch-retry-table.mjs revert   # restore
+node hooks/auto-continue.mjs status
+node hooks/auto-continue.mjs child-status
+node hooks/auto-continue.mjs child off
+node hooks/auto-continue.mjs child on
+node hooks/auto-continue.mjs child-reset
 ```
 
-Fully exit ZCode (**including its tray process**) before applying, then **restart the client after apply**. Disk changes do not hot-load, and old failed turns do not revive. The script uses version-and-hash-specific backups, a manifest and a lock, and refuses stale or mismatched restores. The lock coordinates only this patcher, **not the official updater: do not apply during a client upgrade**.
+Storage errors are reported explicitly: a direct command remains intercepted rather than being sent to the model for accidental execution; child-only CLI control failures return a non-zero exit code. Global off/pause/reset save their shared signal first, so child-storage errors should not prevent the shared control state from being written.
 
-Local plugin icons are refused by the settings UI (its guard only accepts `https://`); [`scripts/patch-icon-src.mjs`](scripts/patch-icon-src.mjs) does an in-place equal-length patch to also allow `data:image/`:
+## Child-agent retry protocol
 
-```bash
-node scripts/patch-icon-src.mjs apply       # fully quit ZCode first
+### Five retries, not counting the initial call
+
+| Retry number | Default wait | Cumulative wait (request time excluded) |
+| --- | --- | --- |
+| 1 | 5 seconds | 5 seconds |
+| 2 | 10 seconds | 15 seconds |
+| 3 | 15 seconds | 30 seconds |
+| 4 | 20 seconds | 50 seconds |
+| 5 | 25 seconds | 75 seconds |
+
+Success ends the chain early; retries are not forced to run all five times. After exhaustion no further retry instructions are emitted. The counter is the plugin’s scheduled retry budget; it does not prove the parent actually invoked the tool that many times.
+
+### Five supported hook events
+
+- `SessionStart`: inject policy.
+- `UserPromptSubmit`: intercept control commands; an ordinary new prompt cancels prior child waits for that parent session, resets Stop counters and injects policy.
+- `PostToolUse`: track recognizable accepted/failure/completion results.
+- `PostToolUseFailure`: account for visible task failures, guards and backoff.
+- `Stop`: preserve the independent turn-ending content recovery path.
+
+Tool matchers target Agent, Task and SendMessage, optionally prefixed with `functions.`; unrelated tools such as Bash and Edit are excluded. CamelCase and snake_case input names are supported. The plugin does not register nonexistent `Notification` / `SubagentStop` events or rewrite native tool inputs.
+
+### Identity, deduplication and cancellation
+
+For a known child, prefer `SendMessage` to the same ID and retain the same model. Do not guess or create an identity when no valid child ID is available. Agent/Task launch fingerprints can correlate the initial call with a returned agent ID. If identical inputs return different IDs, the plugin refuses to merge them, preventing one agent’s success from clearing another agent’s budget.
+
+Shared-control, parent-session and reset generations invalidate old waits. A late failure from a registered old call does not become a retry in the new generation. Deduplication, completed-call and call-generation memory is bounded to the **most recent 64 IDs**, not an unlimited historical log. New input affects only its parent session; global off, pause and reset apply to all child waits.
+
+Waits do not hold the file lock. They recheck config, controls and ticket state on a short interval, including cancellation and chain age immediately before emitting an instruction. Hook timeouts are set to 330 seconds to allow the maximum supported base delay and its fifth 300-second wait. Stops/shutdowns not reported to a hook are not observable.
+
+A background FAILED message is covered only when the parent model actually receives it and can correlate it with the same chain. This model-followed protocol does not provide the same deterministic plugin-side accounting and timing as a visible tool event.
+
+## Configuration
+
+ZCode sets `$ZCODE_PLUGIN_DATA` for plugin processes. Direct CLI use without that variable defaults to `~/.zcode/auto-resume`. The config file is `config.json` in that directory; when absent, defaults apply.
+
+Example (standard JSON, no comments):
+
+```json
+{
+  "enabled": true,
+  "childRetryEnabled": true,
+  "childRetryDelaySec": 5,
+  "childRetryMaxAttempts": 5,
+  "childRetryMaxAgeSec": 0,
+  "maxRetries": 8,
+  "cooldownBaseSec": 10,
+  "cooldownFactor": 2,
+  "cooldownMaxSec": 60,
+  "loopGuardRepeats": 3,
+  "truncationGuard": true,
+  "emptyResponseRetry": true,
+  "scanTranscript": true,
+  "debug": false
+}
 ```
 
-ZCode upgrades overwrite both patches. After upgrading, check the version and `status` first; re-apply the retry patch only on supported versions, and wait for adaptation on unsupported versions. Use `revert` to restore. The scripts auto-detect common install locations; if not found, set `ZCODE_CJS_PATH` / `ZCODE_ASAR_PATH` or create `scripts/.local-paths.json` (gitignored) with your local paths.
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Config-level global switch; runtime state can additionally disable/pause |
+| `childRetryEnabled` | `true` | Child protocol switch, independent from Stop |
+| `childRetryDelaySec` | `5` | Base seconds; retry n waits n times the base. Normalized to 0.1–60; zero uses the default |
+| `childRetryMaxAttempts` | `5` | Maximum 0–5 retries; zero disables retries; initial call excluded |
+| `childRetryMaxAgeSec` | `0` | Zero disables chain-age expiry; positive values limit the whole failure chain and may end it early |
+| `maxRetries` | `8` | Stop plugin attempt count, not a guarantee about native client turns |
+| `cooldownBaseSec` / `cooldownFactor` / `cooldownMaxSec` | `10 / 2 / 60` | Stop adaptive backoff, independent from child linear backoff |
+| `loopGuardRepeats` | `3` | Repeated-identical-error guard for Stop |
+| `truncationGuard` / `emptyResponseRetry` | `true` | Stop truncation and empty-response recovery |
+| `debug` | `false` | Dumps non-tool raw input; may contain private content, so defaults off |
 
-**Current verification scope:** unit / CLI tests and a syntax dry-run against a real client bundle. **End-to-end retry after a real model failure has not yet been performed**; passing tests is not proof of real failure recovery. Run the local, dependency-free tests from the repository root:
+Stop also supports continuation templates, error regexes and false-positive thresholds; see [hook default configuration comments](hooks/auto-continue.mjs). Child handling does not apply Stop’s permanent-error regex table. The child path fails closed on read errors, malformed JSON or non-object roots; do not assume every legacy Stop parser has identical validation behavior.
+
+## State, privacy and concurrency
+
+- `state.json`: global switch, pause, custom message, Stop counters and shared cancellation generation.
+- `child/`: separate child registry, hashed associations, call generations, budgets and pending-instruction tickets; no raw prompts, tool inputs or errors.
+- `auto-continue.log`: hook diagnostics. **The legacy Stop path may log an error excerpt, and custom commands may appear in logs.** Do not publish the entire plugin-data directory.
+- `last-input.json`: dumps non-tool event input only when debug is enabled; may include user prompts. Child tool events are excluded.
+
+Child storage uses short-held cross-process locks, unique temporary files and atomic replacement with a multi-file transaction marker. Lock/storage errors, malformed state and partial transactions conservatively stop child instructions; they are not guessed-repaired. Capacity is capped at 64 parent sessions, 64 chains per session and 256 total chains. Historical budgets are not automatically evicted when full, and `child-reset` does not free registry capacity.
+
+In `child-status`, `attempts` is scheduled budget, `排程` / `pending=true` indicates a pending wait, and `已发提示` means an instruction ticket was claimed. None is evidence of native resubmission or task success. Legacy terminal settings/records in `status` are compatibility display only; they do not mean a client patch is installed.
+
+## Troubleshooting
+
+| Symptom | What to inspect |
+| --- | --- |
+| Command not directly intercepted | Confirm UserPromptSubmit is runnable; use the correct plugin root and data directory for CLI |
+| Child policy missing | Check that all five events are available, the plugin is loaded and child/global switches are enabled |
+| Instruction emitted but no retry occurred | The parent model must follow the instruction; this is not a native resubmission API. Check whether the parent is still able to run and inspect uncertain side effects |
+| Launch succeeded but budget was not reset | `accepted` is not `completed`; this is expected |
+| Late failure after cancellation was ignored | Old-call events are rejected by generation checks; this is expected |
+| Child status disabled/unreadable | Check JSON roots, directory permissions, lock and transaction state; old records missing generation fields may fail closed and are not auto-migrated |
+| Child capacity reached | Reset does not remove registrations. Disable the plugin, back up `child/` and ensure no hooks are waiting before manual maintenance |
+| Stop false positives/missed errors | Adjust `permanentPatterns`, `transientPatterns`, coverage and discussion guards |
+| Red “Model request failed.” banner | Check the exact error and hook records; `turn.failed` can bypass hooks, and the banner alone does not identify a network/proxy cause |
+
+Back up data before maintenance. Do not delete locks/state while hooks may still be waiting. The plugin does not close the client, delete historical budgets or restart other sessions.
+
+## Development and verification
+
+Runtime files: `.zcode-plugin/plugin.json`, `commands/auto-continue.md`, `hooks/hooks.json`, `hooks/auto-continue.mjs`, `lib/child-retry.mjs` and `lib/child-hook.mjs`. No third-party runtime dependencies.
 
 ```bash
 node --test tests/*.test.mjs
+node --check hooks/auto-continue.mjs
+node --check lib/child-retry.mjs
+node --check lib/child-hook.mjs
+git diff --check
 ```
 
-### With the native goal mode `/goal`
+Tests cover the pure reducer, five-attempt linear budgeting, accepted/completion distinction, real Node hook subprocess output, concurrent deduplication, cancellation during waits, session isolation, stale events, distinct-agent identity, malformed-storage fail-closed behavior, control failures and exclusion of tool payloads from persistence. Tests use temporary directories and short waits; they do not modify the actual client.
 
-ZCode has a built-in goal loop: `/goal <objective>` checks progress and requests continuation for unfinished work **only while the session lifecycle continues** (`/goal pause|resume|clear` to manage; goals auto-pause when you stop the session). `/goal` handles unfinished objectives; this plugin handles only matching content that reaches Stop. Neither is an external watchdog for arbitrary failures. An active goal is not a timer-based retry guarantee; failed turns can still require a manual "continue", or `/goal resume` as appropriate for the goal state.
+**Verification levels:** unit/subprocess tests passing ≠ the current process loaded the plugin ≠ a real provider/background failure has recovered. End-to-end automatic resubmission after a real model failure has not been performed; test success is not a recovery guarantee.
 
-## Configuration & troubleshooting
+## Historical patches and native goal mode
 
-> [!IMPORTANT]
-> **A red "Model request failed." banner ≠ broken plugin, nor guaranteed patch recovery.** Model `turn.failed` does not run Stop, so the plugin cannot intervene. The banner alone does not identify the cause: inspect the specific error, client version and path rather than assuming local network / proxy trouble. The patch covers only the limited paths above; exhausted native budgets or boundary protections can still leave a failed turn needing manual "continue".
->
-> **Separate operation from recovery verification**: green hook timings behind the anchor icon show hook execution; `/auto-continue status` showing "running" confirms the control path. Neither proves that the client patch is loaded or that a real model failure recovered end to end.
+The repository retains the older [Start Plan patcher](scripts/patch-retry-table.mjs) and [icon patcher](scripts/patch-icon-src.mjs). They are separate tools that require explicit execution, not part of pure-plugin installation. This plugin-only release does not include the experimental terminal fresh-continuation changes that may exist in the local worktree. Evaluate functionality using this README's pure-plugin scope; do not assume unrelated local patch scripts are part of this release.
 
-A `config.json` in the data directory (`$ZCODE_PLUGIN_DATA`) overrides any default (backoff, caps, recovery texts, pattern tables, `debug` raw-input dumps) — see the fully commented [hooks/auto-continue.mjs](hooks/auto-continue.mjs). Logs live next to it as `auto-continue.log`.
+The retained historical retry script covers Start Plan retry-table changes for 0.16.x/0.17.x and a narrow upstream classifier case for exact 0.18.0; its 31 delays total 1548 seconds (~25.8 minutes) and apply only to a provider-specific admission-busy path, not all model failures. A pure-plugin install does not require any `apply` command.
 
-| Symptom | Fix |
-| --- | --- |
-| Hooks not firing | Confirm both hooks show runnable on the plugin detail page; check ZCode logs |
-| See what the hook receives | Set `"debug": true` in config, read `last-input.json` in the data dir |
-| Wrongly continues / misses | Tune `permanentPatterns` / `transientPatterns` / `minErrorCoverage` |
+Native `/goal` advances unfinished objectives, Stop handles reachable turn-ending content, and the child protocol handles visible child-task failures. None is an external watchdog for arbitrary terminal failures. An active goal is not a timer-based retry guarantee.
 
-## Credits & license
+The [zcode-plugin-dev skill](skills/zcode-plugin-dev/) and older hook-contract reference are also included for plugin layout and historical troubleshooting; runtime capabilities should be verified against the current ZCode version.
 
-- [dsh-auto-continue](https://github.com/HsiangNianian/dsh-auto-continue) (MIT) — classification & backoff ideas
-- [dustinmoon78/zcode-auto-continue](https://github.com/dustinmoon78/zcode-auto-continue) — truncation/empty-response recovery, stdin field findings
-- [chr431/zcode-plugin-auto-continue](https://github.com/chr431/zcode-plugin-auto-continue) — direct command & timed toggles
+## Credits and license
 
-Code released under [MIT](LICENSE). Unofficial plugin, not affiliated with Z.ai; use at your own risk.
+- [dsh-auto-continue](https://github.com/HsiangNianian/dsh-auto-continue) (MIT): classification and backoff ideas.
+- [dustinmoon78/zcode-auto-continue](https://github.com/dustinmoon78/zcode-auto-continue): truncation/empty-response recovery and field findings.
+- [chr431/zcode-plugin-auto-continue](https://github.com/chr431/zcode-plugin-auto-continue): direct commands and timed toggles.
+- [archify](https://github.com/tt-a1i/archify): existing Stop flow diagram.
 
-<p align="center">
-  <sub>Bounded retries on supported paths — manual continuation may still be needed.</sub>
-</p>
+Released under the [MIT license](LICENSE). Unofficial plugin; not affiliated with Z.ai.
