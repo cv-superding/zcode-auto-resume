@@ -1,5 +1,18 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
+            "timeoutMs": 10000,
+            "statusMessage": "auto-continue: 注入子任务有界重试协议"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
@@ -21,7 +34,35 @@
             "command": "node",
             "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
             "timeoutMs": 10000,
-            "statusMessage": "auto-continue: 重置重试计数"
+            "statusMessage": "auto-continue: 处理控制命令与子任务策略"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(?:functions\\.)?(?:Agent|Task|SendMessage)$",
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
+            "timeoutMs": 330000,
+            "statusMessage": "auto-continue: 核对子任务接受与完成状态"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^(?:functions\\.)?(?:Agent|Task|SendMessage)$",
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
+            "timeoutMs": 330000,
+            "statusMessage": "auto-continue: 有界等待后提示父代理重试同一子任务"
           }
         ]
       }

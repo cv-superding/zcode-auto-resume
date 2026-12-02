@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * zcode-auto-resume — Stop / UserPromptSubmit 钩子引擎
+ * zcode-auto-resume — 纯插件 Stop 恢复与 child 可见失败提示协议
  *
  * Stop 事件：检查回合结束原因。
  *   - 临时性错误（系统繁忙 / 限流 / 5xx / 超时 / 网络错误）→ 按自适应退避等待后
@@ -8,16 +8,19 @@
  *   - 输出截断（未闭合代码块 / 尾部省略号 / 悬空标点）或空响应 → 用对应的恢复文本继续；
  *   - 永久性错误（认证 / 余额 / 模型不存在 / 上下文超限）与正常完成不干预。
  * UserPromptSubmit 事件：
- *   - 拦截 /auto-continue 直连命令（on/off/status/msg/pause），不经过模型、零 token；
- *   - 其余用户新输入视为人工介入，重置该会话的重试计数。
+ *   - 拦截 /auto-continue 直连命令（on/off/status/msg/pause/reset），不经过模型、零 token；
+ *   - terminal 合成继续保留预算；其余新输入重置 Stop 计数并撤销本会话旧 child 等待。
+ * SessionStart / UserPromptSubmit：注入 child 策略，由父模型执行重试，不直接重发工具。
+ * PostToolUse / PostToolUseFailure：独立 child 记账、可中止等待和 additionalContext 输出。
  *
  * 输入字段同时兼容 ZCode 驼峰（sessionId / responseText / stopHookActive…）
  * 与 Claude Code 风格下划线（session_id / last_assistant_message / stop_hook_active…）。
  *
- * 状态与配置保存在数据目录（$ZCODE_PLUGIN_DATA，缺省 ~/.zcode/auto-continue/）：
+ * 状态与配置保存在数据目录（$ZCODE_PLUGIN_DATA，缺省 ~/.zcode/auto-resume/）：
  *   config.json — 可覆盖任意默认配置（见 DEFAULT_CONFIG）
  *   state.json  — 开关 / 暂停期限 / 自定义继续消息 / 每会话重试计数
- *   auto-continue.log — 运行日志；last-input.json — debug 模式下的原始输入
+ *   child/ — 独立 child 控制与重试状态（不存正文）；具体格式见 lib/child-hook.mjs
+ *   auto-continue.log — 运行日志；last-input.json — debug 非工具事件原始输入
  *
  * 手动 CLI（与 /auto-continue 命令等价）：
  *   node auto-continue.mjs status
@@ -29,6 +32,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { childPolicyContext, handleChildTool, controlChild, describeChildStatus } from '../lib/child-hook.mjs';
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -37,6 +42,18 @@ import path from 'node:path';
 const DEFAULT_CONFIG = {
   /** 总开关（/auto-continue off 可在运行时覆盖，见 state.enabled）。 */
   enabled: true,
+  /** 纯插件子任务提示协议，预算独立于 Stop；不是原生工具重提 API。 */
+  childRetryEnabled: true,
+  childRetryDelaySec: 5,
+  childRetryMaxAttempts: 5,
+  childRetryMaxAgeSec: 0,
+  /** 历史兼容设置，当前纯插件不安装客户端补丁；仅精确 0.18.3 客户端补丁支持：terminal 抛出的失败均可发起新的继续回合，仍受取消与安全守卫限制。 */
+  terminalRetryEnabled: true,
+  /** 线性退避基础步长（秒）：第 n 次等待 n 倍，默认 5/10/15/20/25s。 */
+  terminalRetryDelaySec: 5,
+  terminalRetryMaxAttempts: 5,
+  /** 续跑链龄上限（秒）：0 表示不按链龄过期；显式正值启用上限。 */
+  terminalRetryMaxAgeSec: 0,
   /** 同一会话最多自动继续次数（用户新输入后重置）。 */
   maxRetries: 8,
   /** 首次重试前冷却秒数，之后按 cooldownFactor 递增。 */
@@ -155,9 +172,13 @@ function saveState(state) {
     .slice(0, 50);
   state.sessions = Object.fromEntries(entries);
   const file = path.join(dir, 'state.json');
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 function log(message) {
@@ -190,6 +211,7 @@ function normalizeInput(raw) {
     // responseText / responsePreview 为部分 ZCode 版本的实测字段，responsePreview 可能被截断
     lastMessage: String(pick('last_assistant_message', 'lastAssistantMessage', 'responseText', 'responsePreview') ?? ''),
     prompt: String(pick('prompt', 'userPrompt', 'promptText') ?? ''),
+    inputSource: String(pick('inputSource', 'input_source') ?? ''),
   };
 }
 
@@ -387,10 +409,39 @@ function formatDuration(ms) {
   return `${Math.floor(hours / 24)} 天`;
 }
 
+function advanceTerminalRetryReset(state) {
+  const previousResetAt = Number.isFinite(state.terminalRetryResetAt) ? state.terminalRetryResetAt : 0;
+  state.terminalRetryResetAt = Math.max(Date.now(), previousResetAt + 1);
+}
+
 function stateEnabled(state, config) {
   if (state.enabled === false) return false;
   if ((state.pausedUntil || 0) > Date.now()) return false;
   return config.enabled !== false;
+}
+
+function freshTerminalStatuses() {
+  const dir = path.join(dataDir(), 'terminal-status');
+  const now = Date.now();
+  const records = [];
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      try {
+        const record = JSON.parse(fs.readFileSync(path.join(dir, entry.name), 'utf8'));
+        if (typeof record?.sessionId !== 'string' || !record.sessionId || !Number.isFinite(record.updatedAt)) continue;
+        if (!Number.isInteger(record.pid) || record.pid <= 0 || !Number.isInteger(record.attempts) || record.attempts < 0) continue;
+        if (typeof record.active !== 'boolean') continue;
+        if (record.updatedAt > now || now - record.updatedAt >= 60 * 60 * 1000) continue;
+        records.push(record);
+      } catch {
+        // 单个损坏 / 正在替换的状态文件不影响其他记录。
+      }
+    }
+  } catch {
+    // 没有运行记录不代表客户端已安装或加载 terminal 补丁。
+  }
+  return records.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function describeStatus(state, config) {
@@ -401,19 +452,48 @@ function describeStatus(state, config) {
   } else lines.push('运行中');
   lines.push(`自定义继续消息: ${state.customMessage ? `「${state.customMessage}」` : '未设置（使用默认）'}`);
   const sessions = Object.entries(state.sessions || {});
-  lines.push(`会话记录 ${sessions.length} 条:`);
+  lines.push(`Stop 钩子会话记录 ${sessions.length} 条:`);
   for (const [id, s] of sessions.slice(0, 10)) {
-    lines.push(`  ${id.slice(0, 12)}…  连续继续 ${s.count} 次 / 重复错误 ${s.repeats} 次  (${new Date(s.updatedAt).toLocaleString()})`);
+    lines.push(`  ${id.slice(0, 12)}…  Stop 连续继续 ${s.count} 次 / 重复错误 ${s.repeats} 次  (${new Date(s.updatedAt).toLocaleString()})`);
+  }
+  lines.push(`Terminal retry 设置: terminalRetryEnabled=${config.terminalRetryEnabled} / ` +
+    `terminalRetryDelaySec=${config.terminalRetryDelaySec} / terminalRetryMaxAttempts=${config.terminalRetryMaxAttempts} / ` +
+    `terminalRetryMaxAgeSec=${config.terminalRetryMaxAgeSec}`);
+  const terminalRetryAttempts = Math.max(0, Math.min(20, Math.floor(Number(config.terminalRetryMaxAttempts) || 0)));
+  const terminalRetryStep = Math.max(100, Math.min(60000, Number(config.terminalRetryDelaySec) * 1000 || 5000)) / 1000;
+  const terminalRetryDelays = Array.from({ length: terminalRetryAttempts },
+    (_, index) => terminalRetryStep * (index + 1)).join('/');
+  const terminalRetryAge = Number(config.terminalRetryMaxAgeSec) > 0
+    ? `上限 ${Math.max(5, Math.min(3600, Number(config.terminalRetryMaxAgeSec)))}s` : '不限（0）';
+  lines.push(`Terminal retry 策略: 最多 ${terminalRetryAttempts} 次 / 等待 ${terminalRetryDelays}s / ` +
+    `链龄${terminalRetryAge} / 成功即结束（仍受取消与安全守卫限制）`);
+  const terminalStatuses = freshTerminalStatuses();
+  lines.push(`Terminal retry 运行记录（最近 1 小时，不代表已安装或加载补丁）: ${terminalStatuses.length} 条`);
+  for (const record of terminalStatuses) {
+    lines.push(`  sessionId=${record.sessionId} pid=${record.pid} attempts=${record.attempts} active=${record.active} ` +
+      `updatedAt=${record.updatedAt} startedAt=${record.startedAt} failedTurnId=${record.failedTurnId} ` +
+      `pendingAt=${record.pendingAt} reason=${record.reason}`);
   }
   return lines.join('\n');
 }
 
-function runCommand(argsText, state) {
+async function cancelChildAfterSharedSave(action) {
+  try {
+    await controlChild(dataDir(), action);
+    return '';
+  } catch {
+    log('[child-control] child 存储不可用；共享取消信号已保存');
+    return '；child 控制存储不可用，共享取消信号已保存，请查看 child-status';
+  }
+}
+
+async function runCommand(argsText, state) {
   const tokens = String(argsText || '').trim().split(/\s+/).filter(Boolean);
   const [command, ...rest] = tokens;
   const subArgs = rest.join(' ');
   const usage =
-    '用法: /auto-continue on | off [时长] | pause [时长] | resume | status | msg <文本> | msg clear\n' +
+    '用法: /auto-continue on | off [时长] | pause [时长] | resume | status | reset | msg <文本> | msg clear\n' +
+    '子任务: child-status | child-reset | child on | child off\n' +
     '时长格式: 45s / 30m / 2h / 1d，纯数字按分钟';
 
   switch ((command || 'status').toLowerCase()) {
@@ -433,17 +513,40 @@ function runCommand(argsText, state) {
       if (durationMs !== null) {
         state.enabled = true;
         state.pausedUntil = Date.now() + durationMs;
+        advanceTerminalRetryReset(state);
         saveState(state);
-        return `auto-continue 已暂停 ${formatDuration(durationMs)}，到期自动恢复`;
+        const warning = await cancelChildAfterSharedSave('cancel-all');
+        return `auto-continue 已暂停 ${formatDuration(durationMs)}，到期自动恢复${warning}`;
       }
       state.enabled = false;
       state.pausedUntil = 0;
+      advanceTerminalRetryReset(state);
       saveState(state);
-      return 'auto-continue 已关闭（/auto-continue on 重新开启）';
+      const warning = await cancelChildAfterSharedSave('cancel-all');
+      return 'auto-continue 已关闭（/auto-continue on 重新开启）' + warning;
     }
     case 'status': {
       const config = loadConfig();
-      return describeStatus(state, config);
+      return (await describeChildStatus(dataDir())) + '\n\n' + describeStatus(state, config);
+    }
+    case 'child-status':
+      return describeChildStatus(dataDir());
+    case 'child-reset':
+      await controlChild(dataDir(), 'reset');
+      return '子任务重试预算已清零，待发重试提示已取消；Stop 计数不变';
+    case 'child': {
+      const action = subArgs.toLowerCase();
+      if (action !== 'on' && action !== 'off') return usage;
+      await controlChild(dataDir(), action);
+      return action === 'on' ? '子任务重试协议已开启（不会复活旧等待）' : '子任务重试协议已关闭，待发重试提示已取消';
+    }
+    case 'reset': {
+      state.sessions = {};
+      advanceTerminalRetryReset(state);
+      saveState(state);
+      const warning = await cancelChildAfterSharedSave('reset');
+      return (warning ? 'Stop 重试计数已清零；已保存子任务重置与取消信号' :
+        '所有会话的 Stop 与子任务重试计数已清零；已发出待续链取消信号') + warning;
     }
     case 'msg':
     case 'message': {
@@ -577,34 +680,17 @@ async function handleStop(input, config, state) {
 // 手动 CLI（与 /auto-continue 命令共用逻辑）
 // ---------------------------------------------------------------------------
 
-function runCli(argv) {
-  const state = loadState();
-  const [command, ...rest] = argv;
-  switch ((command || '').toLowerCase()) {
-    case 'status': {
-      console.log(describeStatus(state, loadConfig()));
-      return true;
-    }
-    case 'on':
-    case 'resume':
-      console.log(runCommand('on', state));
-      return true;
-    case 'off':
-    case 'pause':
-      console.log(runCommand(['off', ...rest].join(' '), state));
-      return true;
-    case 'msg':
-      console.log(runCommand(['msg', ...rest].join(' '), state));
-      return true;
-    case 'reset': {
-      state.sessions = {};
-      saveState(state);
-      console.log('所有会话的重试计数已清零');
-      return true;
-    }
-    default:
-      return false;
+async function runCli(argv) {
+  const commands = new Set(['status', 'on', 'resume', 'start', 'off', 'pause', 'stop',
+    'msg', 'message', 'reset', 'child-status', 'child-reset', 'child', 'help']);
+  if (!commands.has((argv[0] || '').toLowerCase())) return false;
+  try {
+    console.log(await runCommand(argv.join(' '), loadState()));
+  } catch {
+    console.error('控制命令未完成：状态保存失败或 child 控制存储不可用，请检查目录权限与 child-status。');
+    process.exitCode = 1;
   }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -622,7 +708,7 @@ function readStdin() {
 async function main() {
   // 手动 CLI 模式：node auto-continue.mjs status|on|off|pause|resume|msg|reset
   const cliArgs = process.argv.slice(2).filter((a) => a && !a.startsWith('-'));
-  if (cliArgs.length && runCli(cliArgs)) return;
+  if (cliArgs.length && await runCli(cliArgs)) return;
 
   const raw = readStdin();
   let rawInput = {};
@@ -634,11 +720,14 @@ async function main() {
       return;
     }
   }
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return;
   const input = normalizeInput(rawInput);
   const config = loadConfig();
   const state = loadState();
 
-  if (config.debug) {
+  // 工具事件不转储原始输入：child 状态仅保存有界标识和哈希，不落盘子任务正文/错误。
+  const toolEvent = input.event === 'PostToolUse' || input.event === 'PostToolUseFailure';
+  if (config.debug && !toolEvent) {
     try {
       fs.mkdirSync(dataDir(), { recursive: true });
       fs.writeFileSync(path.join(dataDir(), 'last-input.json'), JSON.stringify({ at: new Date().toISOString(), raw: rawInput }, null, 2));
@@ -648,15 +737,35 @@ async function main() {
   }
 
   try {
+    const injectContext = (text) => {
+      if (!text) return;
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: input.event, additionalContext: text },
+      }));
+    };
+    if (input.event === 'SessionStart') {
+      injectContext(await childPolicyContext(dataDir()));
+      return;
+    }
+    if (toolEvent) {
+      injectContext(await handleChildTool(rawInput, dataDir()));
+      return;
+    }
     if (input.event === 'UserPromptSubmit') {
       const commandArgs = isCommandPrompt(input.prompt);
       if (commandArgs !== null) {
         log(`[command] /auto-continue ${commandArgs}`);
-        blockPrompt(runCommand(commandArgs, state));
+        try {
+          blockPrompt(await runCommand(commandArgs, state));
+        } catch {
+          blockPrompt('控制命令未完成：状态保存失败或 child 控制存储不可用，请检查目录权限与 child-status；未发起任务重试。');
+        }
         return;
       }
-      // 普通用户新输入：人工介入，重置重试计数
-      const session = state.sessions[input.sessionId];
+      // 历史 terminal 合成继续不是人工输入，不能补充自己的 Stop 重试预算。
+      if (input.inputSource === 'auto-resume-terminal' || input.prompt.startsWith('[zcode-auto-resume:terminal]')) return;
+      // Stop 计数独立处理，child 存储故障不能挡住旧路径的用户输入重置。
+      const session = state?.sessions?.[input.sessionId];
       if (session && (session.count > 0 || session.repeats > 0)) {
         session.count = 0;
         session.repeats = 0;
@@ -665,6 +774,13 @@ async function main() {
         saveState(state);
         log(`[reset] session=${input.sessionId} 用户新输入，重试计数清零`);
       }
+      try {
+        await controlChild(dataDir(), 'cancel-session', input.sessionId);
+      } catch {
+        log(`[child-control] session=${input.sessionId} child 存储不可用，未能写入输入取消标记`);
+        return;
+      }
+      injectContext(await childPolicyContext(dataDir()));
       return;
     }
 
