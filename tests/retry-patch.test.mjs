@@ -75,6 +75,9 @@ test('permanent mappings and explicit native decisions retain precedence', () =>
     { message: 'context length exceeded; temporarily unavailable' },
     { message: 'model not found; temporarily unavailable' },
     { message: 'policy blocked; temporarily unavailable' },
+    { message: 'Unusual activity; service unavailable' },
+    { message: 'Account is suspended; temporarily unavailable' },
+    { message: '账号已封禁，系统繁忙' },
     { cancelled: true }, { isRetryable: false }, { retryable: false },
   ];
   for (const extra of cases) {

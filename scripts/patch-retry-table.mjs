@@ -46,6 +46,7 @@ function __zcodeAutoResumeTransient018(error, message, statusCode) {
       current = current.cause;
     }
     const text = parts.join(' ');
+    if (/unusual[\s_-]+activity|(?:account|access)[\s_-]+(?:(?:has[\s_-]+been|is|was)[\s_-]+)?(?:suspended|disabled|blocked|restricted|banned)\b|(?:账号|帐号|账户).{0,8}(?:封禁|封锁|受限|停用|禁用|被限制|已限制)|异常活动|可疑活动/i.test(text)) return false;
     if (/abort|cancel|unauthor|forbidden|auth(?:entication|orization)?[_ -]?(?:fail|error)|invalid.{0,24}(?:api[_ -]?key|credential)|quota|billing|payment|insufficient.{0,20}(?:balance|funds)|model.{0,20}not[_ -]?(?:found|exist)|unknown[_ -]?model|context.{0,20}(?:length|limit|exceed)|invalid[_ -]?request|policy[_ -]?(?:block|reject)|safety|content[_ -]?filter|认证|鉴权|余额不足|配额|上下文.{0,10}(?:超限|过长)|模型不存在|主动停止/i.test(text)) return false;
     return opaqueMagpieError || /\b(?:upstream(?: service)? (?:is )?(?:temporarily unavailable|unavailable|overloaded)|service (?:is )?(?:temporarily unavailable|unavailable)|temporarily unavailable)\b|(?:当前)?系统繁忙|上游服务暂时不可用/i.test(text);
   } catch {

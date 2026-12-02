@@ -34,6 +34,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { childPolicyContext, handleChildTool, controlChild, describeChildStatus } from '../lib/child-hook.mjs';
+import { isPlatformRestricted } from '../lib/restrictions.mjs';
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -72,9 +73,9 @@ const DEFAULT_CONFIG = {
   /** 空响应的恢复指令。 */
   emptyContinueText:
     '上一轮回复内容为空（可能是服务临时异常）。请继续完成任务并给出正常回复。',
-  /** 连续出现完全相同的错误内容达到该次数后放弃，防止无效重试刷屏。 */
+  /** 同一错误指纹最多允许的连续恢复次数，下一次停止，防止无效重试刷屏。 */
   loopGuardRepeats: 3,
-  /** 仅当最后一条消息短于该长度时才做完整错误匹配（错误横幅都很短）。 */
+  /** 临时性错误的完整匹配长度上限；永久错误与平台限制不受此限制。 */
   maxErrorLength: 500,
   /** 消息不长于该值时视为纯错误横幅，命中关键词即可判定。 */
   bannerMaxLength: 80,
@@ -118,6 +119,13 @@ const DEFAULT_CONFIG = {
     '连接中断', '连接失败', '请求失败',
     'stream (error|ended unexpectedly|closed)', 'sse error', 'request failed',
   ],
+};
+
+const STOP_REASONS = {
+  restricted: '平台限制：已停止自动重试，请按服务提示处理或联系官方支持；on 不会解除限制。',
+  permanent: '不可重试错误：请检查认证、余额、模型或上下文。',
+  budget: '已达到重试上限，请检查失败原因后再决定下一步。',
+  loop: '相同错误反复出现，已停止自动重试，请检查失败原因。',
 };
 
 /** transcript 讨论判定 / 长消息尾部判定共用的严格标记。 */
@@ -260,7 +268,7 @@ function matchRatio(patterns, message) {
 }
 
 /**
- * 文本错误分类。返回 'transient' | 'permanent' | null（null = 不是错误）。
+ * 文本错误分类。返回 'restricted' | 'permanent' | 'transient' | null（非错误）。
  * 永久性判定优先：带强信号（401 / 配额 / 模型不存在等）的消息即使含
  * 「稍后再试」也不重试；其余含临时性关键词的视为可恢复错误。
  */
@@ -268,13 +276,16 @@ function classifyText(text, config) {
   const message = String(text || '').trim();
   if (!message) return null;
 
+  // 安全停止优先于长度、截断和自定义临时错误规则；长诊断信息也不能绕过。
+  if (isPlatformRestricted(message)) return 'restricted';
+  if (anyMatch(compile(config.permanentPatterns), message)) return 'permanent';
+
   if (message.length > config.maxErrorLength) {
     // 长消息只认「以严格错误横幅结尾」，避免把讨论错误的正常回答误判为失败
     const tail = message.slice(-120);
     return anyMatch(compile(STRICT_PATTERNS), tail) ? 'transient' : null;
   }
 
-  if (anyMatch(compile(config.permanentPatterns), message)) return 'permanent';
   if (anyMatch(compile(config.transientPatterns), message)) {
     // 短消息视为纯错误横幅；较长消息要求关键词覆盖率达标，
     // 防止正常回答中引用/讨论错误关键词（如「系统繁忙」）被误判为故障
@@ -445,16 +456,26 @@ function freshTerminalStatuses() {
 }
 
 function describeStatus(state, config) {
-  const lines = [];
-  if (state.enabled === false) lines.push('已手动关闭（/auto-continue on 可重新开启）');
+  const lines = ['auto-continue 状态'];
+  if (config.enabled === false) lines.push('状态: 配置已关闭（config.json 中 enabled 为 false，on 不会覆盖）');
+  else if (state.enabled === false) lines.push('状态: 已关闭（/auto-continue on 可重新开启）');
   else if ((state.pausedUntil || 0) > Date.now()) {
-    lines.push(`已暂停，${new Date(state.pausedUntil).toLocaleString()} 自动恢复（还有 ${formatDuration(state.pausedUntil - Date.now())}）`);
-  } else lines.push('运行中');
-  lines.push(`自定义继续消息: ${state.customMessage ? `「${state.customMessage}」` : '未设置（使用默认）'}`);
-  const sessions = Object.entries(state.sessions || {});
-  lines.push(`Stop 钩子会话记录 ${sessions.length} 条:`);
+    lines.push(`状态: 已暂停，${new Date(state.pausedUntil).toLocaleString()} 自动恢复（还有 ${formatDuration(state.pausedUntil - Date.now())}）`);
+  } else lines.push('状态: 运行中（仅处理可恢复故障）');
+  lines.push(`策略: 每会话最多 ${config.maxRetries} 次恢复尝试，冷却 ${config.cooldownBaseSec}s 起（上限 ${config.cooldownMaxSec}s）`);
+  lines.push('控制: /auto-continue off 停止；off 30m 暂停；on 恢复');
+  lines.push(`继续消息: ${state.customMessage ? `自定义「${state.customMessage}」` : '默认消息'}`);
+  lines.push(`配置: ${path.join(dataDir(), 'config.json')}`);
+  lines.push(`日志: ${path.join(dataDir(), 'auto-continue.log')}`);
+  lines.push('边界: 未到达钩子的 turn.failed 无法处理；平台限制不会自动重试。on/off 不控制客户端自身的重试。');
+  const sessions = Object.entries(state.sessions || {}).sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  if (!sessions.length) {
+    lines.push('会话记录: 暂无记录');
+  }
+  lines.push(`Stop 钩子会话记录: ${sessions.length} 个（包括恢复尝试与停止记录）`);
   for (const [id, s] of sessions.slice(0, 10)) {
-    lines.push(`  ${id.slice(0, 12)}…  Stop 连续继续 ${s.count} 次 / 重复错误 ${s.repeats} 次  (${new Date(s.updatedAt).toLocaleString()})`);
+    lines.push(`  ${id.slice(0, 12)}…  连续恢复尝试 ${s.count} 次 / 重复错误 ${s.repeats} 次  (${new Date(s.updatedAt).toLocaleString()})`);
+    if (STOP_REASONS[s.stopReason]) lines.push(`    最近停止: ${STOP_REASONS[s.stopReason]}`);
   }
   lines.push(`Terminal retry 设置: terminalRetryEnabled=${config.terminalRetryEnabled} / ` +
     `terminalRetryDelaySec=${config.terminalRetryDelaySec} / terminalRetryMaxAttempts=${config.terminalRetryMaxAttempts} / ` +
@@ -503,20 +524,23 @@ async function runCommand(argsText, state) {
       state.enabled = true;
       state.pausedUntil = 0;
       saveState(state);
-      return 'auto-continue 已开启';
+      if (loadConfig().enabled === false) return '运行时开关已开启，但 config.json 配置已关闭（enabled: false），不会自动继续。';
+      return 'auto-continue 已开启；平台限制会话仍保持停止，on 不会解除服务限制。';
     }
     case 'off':
     case 'pause':
     case 'stop': {
       const durationMs = rest.length ? parseDurationMs(rest[0]) : null;
       if (rest.length && durationMs === null) return usage;
+      // 即使随后立即 on 或暂停已到期，也不能复活这次已经排队的恢复。
+      for (const session of Object.values(state.sessions || {})) delete session.pendingRetry;
       if (durationMs !== null) {
         state.enabled = true;
         state.pausedUntil = Date.now() + durationMs;
         advanceTerminalRetryReset(state);
         saveState(state);
         const warning = await cancelChildAfterSharedSave('cancel-all');
-        return `auto-continue 已暂停 ${formatDuration(durationMs)}，到期自动恢复${warning}`;
+        return `auto-continue 已暂停 ${formatDuration(durationMs)}，到期自动恢复（仍受 config.json 总开关控制）；已排队的恢复取消。${warning}`;
       }
       state.enabled = false;
       state.pausedUntil = 0;
@@ -603,22 +627,39 @@ function fillTemplate(template, { count, config, errorText }) {
     .replaceAll('{message}', (errorText || '').slice(0, 200));
 }
 
+function recordStop(state, session, reason) {
+  session.stopReason = reason;
+  delete session.pendingRetry;
+  session.updatedAt = Date.now();
+  saveState(state);
+}
+
 async function handleStop(input, config, state) {
   const sessionId = input.sessionId;
   const session = (state.sessions[sessionId] ||= { count: 0, repeats: 0, lastHash: '', updatedAt: 0 });
+  if (session.stopReason === 'restricted') {
+    log(`[skip] session=${sessionId} ${STOP_REASONS.restricted}`);
+    return;
+  }
 
-  // —— 分类：文本错误 → 截断 → transcript 兜底 ——
+  // responsePreview 可能被截断；最后一条 transcript 的限制信号也必须优先。
   const lastMessage = input.lastMessage;
   let verdict = classifyText(lastMessage, config);
+  const transcriptVerdict = inspectTranscript(input.transcriptPath, config);
+  if (transcriptVerdict === 'restricted' || (verdict !== 'restricted' && transcriptVerdict === 'permanent')) {
+    verdict = transcriptVerdict;
+  }
   if (!verdict && lastMessage.trim()) verdict = classifyTruncation(lastMessage, config);
-  if (!verdict) verdict = inspectTranscript(input.transcriptPath, config);
+  if (!verdict) verdict = transcriptVerdict;
 
   if (!verdict) {
     // 回合正常结束（或非错误停止）：重置计数
-    if (session.count > 0 || session.repeats > 0) {
+    if (session.count > 0 || session.repeats > 0 || session.stopReason) {
       session.count = 0;
       session.repeats = 0;
       session.lastHash = '';
+      delete session.stopReason;
+      delete session.pendingRetry;
       session.updatedAt = Date.now();
       saveState(state);
       log(`[reset] session=${sessionId} 回合正常结束，重试计数清零`);
@@ -626,12 +667,12 @@ async function handleStop(input, config, state) {
     return;
   }
 
-  if (verdict === 'permanent') {
+  if (verdict === 'restricted' || verdict === 'permanent') {
     session.count = 0;
     session.repeats = 0;
-    session.updatedAt = Date.now();
-    saveState(state);
-    log(`[skip] session=${sessionId} 永久性错误，不自动继续：${lastMessage.slice(0, 120)}`);
+    session.lastHash = '';
+    recordStop(state, session, verdict);
+    log(`[skip] session=${sessionId} ${STOP_REASONS[verdict]}`);
     return;
   }
 
@@ -647,6 +688,7 @@ async function handleStop(input, config, state) {
     : (lastMessage.trim() || '(assistant 消息为空，transcript 中检测到错误)');
 
   if (session.count >= config.maxRetries) {
+    recordStop(state, session, 'budget');
     log(`[give-up] session=${sessionId} 已连续自动继续 ${session.count} 次（上限 ${config.maxRetries}），放弃`);
     return;
   }
@@ -657,12 +699,16 @@ async function handleStop(input, config, state) {
   else session.repeats = 1;
   session.lastHash = hash;
   if (session.repeats > config.loopGuardRepeats) {
+    recordStop(state, session, 'loop');
     log(`[loop-guard] session=${sessionId} 相同内容连续出现 ${session.repeats} 次，停止重试`);
     return;
   }
 
   session.count += 1;
   session.updatedAt = Date.now();
+  delete session.stopReason;
+  const pendingRetry = randomUUID();
+  session.pendingRetry = pendingRetry;
   saveState(state);
 
   const wait = cooldownMs(session.count, config);
@@ -670,10 +716,21 @@ async function handleStop(input, config, state) {
       `冷却 ${Math.round(wait / 1000)}s，内容：${errorText.slice(0, 120)}`);
   await sleep(wait);
 
-  const template = verdict === 'truncation' ? config.truncationContinueText
-    : verdict === 'empty' ? config.emptyContinueText
-    : (state.customMessage || config.continueText);
-  stopContinue(fillTemplate(template, { count: session.count, config, errorText }));
+  // 等待期间命令在另一个进程执行，必须重读；唯一标记避免 off→on 复活旧任务。
+  const currentConfig = loadConfig();
+  const currentState = loadState();
+  const currentSession = currentState.sessions?.[sessionId];
+  if (!stateEnabled(currentState, currentConfig) || currentSession?.pendingRetry !== pendingRetry ||
+      currentSession.count > currentConfig.maxRetries) {
+    log(`[cancel] session=${sessionId} 冷却期间已关闭、暂停或会话/配置已改变，取消本次自动继续`);
+    return;
+  }
+  delete currentSession.pendingRetry;
+  saveState(currentState);
+  const template = verdict === 'truncation' ? currentConfig.truncationContinueText
+    : verdict === 'empty' ? currentConfig.emptyContinueText
+    : (currentState.customMessage || currentConfig.continueText);
+  stopContinue(fillTemplate(template, { count: currentSession.count, config: currentConfig, errorText }));
 }
 
 // ---------------------------------------------------------------------------
@@ -766,10 +823,12 @@ async function main() {
       if (input.inputSource === 'auto-resume-terminal' || input.prompt.startsWith('[zcode-auto-resume:terminal]')) return;
       // Stop 计数独立处理，child 存储故障不能挡住旧路径的用户输入重置。
       const session = state?.sessions?.[input.sessionId];
-      if (session && (session.count > 0 || session.repeats > 0)) {
+      if (session && (session.count > 0 || session.repeats > 0 || session.stopReason || session.pendingRetry)) {
         session.count = 0;
         session.repeats = 0;
         session.lastHash = '';
+        delete session.stopReason;
+        delete session.pendingRetry;
         session.updatedAt = Date.now();
         saveState(state);
         log(`[reset] session=${input.sessionId} 用户新输入，重试计数清零`);

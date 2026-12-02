@@ -85,7 +85,37 @@ test('missing files use defaults and policy is honest about five non-native retr
   assert.match(policy, /5\/10\/15\/20\/25秒/);
   assert.match(policy, /最多5次.*不含初次/);
   assert.match(policy, /提示协议.*原生/);
+  assert.match(policy, /平台限制.*优先否决.*后台 FAILED/);
   assert.match(await describeChildStatus(f.dir), /可见链数[：:]0/);
+});
+
+for (const [label, extra] of [
+  ['error string', { error: 'Request blocked due to unusual activity. Please retry.' }],
+  ['nested error', { error: { cause: { message: 'Your account has been suspended; please retry.' } } }],
+  ['structured code', { error: { code: 'ACCOUNT_RESTRICTED' } }],
+  ['response message', { toolResponse: { status: 'failed', message: '账号已封禁，请稍后再试' } }],
+  ['response text', { toolResponse: '账户已被限制，请稍后再试' }],
+  ['long response content', { toolResponse: { content: [{ type: 'text', text: `${'detail '.repeat(1800)}Unusual activity.` }] } }],
+]) {
+  test(`platform restriction vetoes child failure from ${label} and child on cannot revive it`, async (t) => {
+    const f = await fixture(t, { permanentPatterns: [], transientPatterns: ['.*'] });
+    assert.equal(await handleChildTool(failure('restriction', extra), f.dir), '');
+    assert.match(await describeChildStatus(f.dir), /取消原因=restricted.*平台限制/);
+    await controlChild(f.dir, 'on');
+    assert.equal(await handleChildTool(failure('after-restriction'), f.dir), '');
+    assert.match(await describeChildStatus(f.dir), /attempts=0/);
+  });
+}
+
+test('child restriction cancels an already pending instruction for the same chain', async (t) => {
+  const f = await fixture(t, { childRetryDelaySec: 1 });
+  const pending = handleChildTool(failure('pending-before-restriction'), f.dir);
+  await scheduled(f.dir);
+  assert.equal(await handleChildTool(failure('restriction-during-wait', {
+    error: { message: 'Unusual activity. Please retry.' },
+  }), f.dir), '');
+  assert.equal(await pending, '');
+  assert.match(await describeChildStatus(f.dir), /取消原因=restricted/);
 });
 
 test('five failures wait n times the base; exhaustion never produces another retry instruction', async (t) => {
