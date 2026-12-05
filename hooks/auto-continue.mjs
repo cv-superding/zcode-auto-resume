@@ -473,7 +473,11 @@ function isCommandPrompt(prompt) {
       return trimmed.slice(prefix.length).trim();
     }
   }
-  return null;
+  // A custom command reaches the hook expanded, not as the raw slash text:
+  // "Run custom command /auto-continue.\nCommand source: ...\n\nAUTOCONTINUE_DIRECT: <args>".
+  // Tied to the command wrapper so a message that merely quotes the marker is left alone.
+  const wrapped = /^Run custom command \/auto-continue\b[\s\S]*?\n\s*AUTOCONTINUE_DIRECT:[ \t]*([^\n]*)/.exec(trimmed);
+  return wrapped ? wrapped[1].trim() : null;
 }
 
 // ---------------------------------------------------------------------------
