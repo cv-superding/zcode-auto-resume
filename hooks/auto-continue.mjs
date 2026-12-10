@@ -39,6 +39,11 @@ import { childPolicyContext, handleChildTool, controlChild, describeChildStatus 
 // 配置
 // ---------------------------------------------------------------------------
 
+const UPSTREAM_STREAM_PATTERNS = [
+  'stream (?:was )?interrupted',
+  'unable to forward upstream stream',
+];
+
 const DEFAULT_CONFIG = {
   /** 总开关（/auto-continue off 可在运行时覆盖，见 state.enabled）。 */
   enabled: true,
@@ -116,7 +121,8 @@ const DEFAULT_CONFIG = {
     'socket hang up', 'fetch failed',
     'network error', 'connection (error|reset|closed|interrupted)', '网络错误', '网络异常', '网络连接',
     '连接中断', '连接失败', '请求失败',
-    'stream (error|ended unexpectedly|closed)', 'sse error', 'request failed',
+    'stream (error|ended unexpectedly|closed)', ...UPSTREAM_STREAM_PATTERNS,
+    'sse error', 'request failed',
   ],
 };
 
@@ -364,7 +370,8 @@ function userDiscussingError(transcriptPath) {
       }
     }
     if (!lastUserText) return false;
-    const discussionPatterns = [...STRICT_PATTERNS, '繁忙', '限流', '超时', '\\b429\\b', '重试', '稍后再试'];
+    const discussionPatterns = [...STRICT_PATTERNS, ...UPSTREAM_STREAM_PATTERNS,
+      '繁忙', '限流', '超时', '\\b429\\b', '重试', '稍后再试'];
     return anyMatch(compile(discussionPatterns), lastUserText);
   } catch {
     return false;

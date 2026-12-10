@@ -68,12 +68,12 @@ The existing [interactive flow](docs/recovery-flow.html) and its [authoring spec
 | --- | --- |
 | Agent / Task / SendMessage failure reaches a hook with a stable call ID | Track an independent budget, wait, then ask the parent model to retry |
 | Unknown provider, quota or authentication tool error | Not filtered through Stop’s permanent-error rules; still subject to child budget and explicit cancellation guards |
-| `accepted` / `queued` / `running` / `started` | Not considered child completion; does not reset budget |
+| `accepted` / `queued` / `running` / `started`; Agent / Task `async_launched`; SendMessage `status: "success"` | Launch or delivery accepted, not child completion; does not reset budget |
 | Explicit `completed` / `succeeded` | End the chain, cancel pending instructions and reset its budget |
 | Only `success: true` or successful tool invocation | Not enough evidence to declare child completion |
 | User cancellation, explicit permission refusal or an explicit busy signal | Veto that chain; emit no retry instruction |
 | Duplicate event, missing stable ID or ambiguous identity | Deduplicate or conservatively ignore |
-| Parent receives a background FAILED message without a tool-hook event | Depends on the parent following policy; plugin does not automatically time or account for it |
+| Parent receives a background FAILED message without a tool-hook event | In 0.18.3 the notification can wake or steer the parent but skips `UserPromptSubmit`; the parent model still initiates `SendMessage` to resume the child. The plugin does not automatically time or account for the notification |
 | Native terminal failure bypasses hooks entirely | No direct plugin takeover interface |
 
 ## Install and update

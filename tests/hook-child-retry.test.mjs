@@ -138,6 +138,27 @@ test('surfaced failures wait once, preserve identity, and emit an instruction ra
   assert.equal(f.run(failure()), '', 'duplicate must not emit a second instruction');
 });
 
+test('native launch and delivery payloads preserve one retry chain through hook subprocesses', (t) => {
+  const f = fixture(t, { childRetryMaxAttempts: 2 });
+  const input = { description: 'Inspect', prompt: 'PRIVATE_NATIVE_PROMPT', subagent_type: 'general-purpose' };
+  assert.match(context(f.run(failure('native-launch-fail', { toolName: 'Agent', toolInput: input })), 'PostToolUseFailure'), /第\s*1\s*次/);
+  const launch = {
+    hookEventName: 'PostToolUse', sessionId: 'parent-one', toolName: 'Agent', toolCallId: 'native-launch-ok', toolInput: input,
+    toolResponse: { status: 'async_launched', isAsync: true, agentId: 'agent-child-one', agentType: 'general-purpose',
+      description: input.description, prompt: input.prompt, childSessionId: 'native-child-session',
+      backgroundTaskId: 'native-background', outputFile: 'PRIVATE_OUTPUT_FILE', canReadOutputFile: false },
+  };
+  assert.match(context(f.run(launch), 'PostToolUse'), /接受.*不等于.*成功/);
+  const delivered = { ...result('native-delivered', 'success'),
+    toolResponse: { status: 'success', messageId: 'native-message', agentId: 'agent-child-one', delivery: 'resumed_background' } };
+  assert.match(context(f.run(delivered), 'PostToolUse'), /接受.*不等于.*成功/);
+  assert.match(context(f.run(failure('native-message-fail')), 'PostToolUseFailure'), /第\s*2\s*次/);
+  assert.match(f.command('child-status'), /可见链数[：:]1/);
+  context(f.run({ hookEventName: 'UserPromptSubmit', sessionId: 'parent-one', prompt: 'New work' }), 'UserPromptSubmit');
+  assert.equal(f.run(failure('native-launch-ok', { toolName: 'Agent', toolInput: input })), '');
+  assert.equal(f.run(failure('native-delivered')), '', 'cancelled native delivery cannot revive after new input');
+});
+
 test('accepted operations do not replenish a budget; completed operations end the chain', (t) => {
   const f = fixture(t, { childRetryMaxAttempts: 2 });
   assert.match(context(f.run(failure('fail-one')), 'PostToolUseFailure'), /第\s*1\s*次/);

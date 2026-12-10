@@ -187,6 +187,53 @@ test('real textual async launch response associates safe IDs without claiming ta
   assert.match(await describeChildStatus(f.dir), /可见链数[：:]1/);
 });
 
+test('native async_launched results link Agent and Task retries to the same child budget', async (t) => {
+  for (const toolName of ['Agent', 'Task', 'functions.Agent', 'functions.Task']) {
+    const f = await fixture(t, { childRetryMaxAttempts: 2 });
+    const input = { description: 'Inspect retry state', prompt: 'PRIVATE_NATIVE_PROMPT', subagent_type: 'general-purpose' };
+    assert.match(await handleChildTool(failure('native-launch-failed', { toolName, toolInput: input }), f.dir), /第1次/);
+    const accepted = await handleChildTool(result('native-launch-accepted', undefined, {
+      toolName, toolInput: input,
+      toolResponse: {
+        status: 'async_launched', isAsync: true, agentId: 'agent-private-one', agentType: 'general-purpose',
+        description: input.description, prompt: input.prompt, childSessionId: 'child-session-one',
+        backgroundTaskId: 'background-one', outputFile: 'PRIVATE_OUTPUT_FILE', canReadOutputFile: false,
+      },
+    }), f.dir);
+    assert.match(accepted, /接受.*不等于.*成功/);
+    assert.match(await handleChildTool(failure('native-child-failed'), f.dir), /第2次/);
+    assert.match(await describeChildStatus(f.dir), /可见链数[：:]1/);
+    for (const record of await records(f.dir)) {
+      assert.doesNotMatch(JSON.stringify(record.value), /PRIVATE_NATIVE_PROMPT|PRIVATE_OUTPUT_FILE/);
+    }
+  }
+});
+
+for (const delivery of [undefined, 'queued', 'steered', 'resumed_background']) {
+  test(`native SendMessage success is delivery acceptance without replenishing budget (${delivery ?? 'unspecified'})`, async (t) => {
+    const f = await fixture(t, { childRetryMaxAttempts: 2 });
+    await handleChildTool(failure('native-message-first'), f.dir);
+    const response = { status: 'success', messageId: 'message-one', agentId: 'agent-private-one',
+      ...(delivery === undefined ? {} : { delivery }) };
+    assert.match(await handleChildTool(result('native-message-delivered', undefined, { toolResponse: response }), f.dir),
+      /接受.*不等于.*成功/);
+    assert.equal(await handleChildTool(result('native-message-delivered', undefined, { toolResponse: response }), f.dir), '',
+      'duplicate delivery cannot emit twice');
+    assert.match(await handleChildTool(failure('native-message-second'), f.dir), /第2次/);
+    assert.match(await handleChildTool(failure('native-message-exhausted'), f.dir), /耗尽|上限/);
+    await handleChildTool(result('native-message-completed', 'completed'), f.dir);
+    assert.match(await handleChildTool(failure('native-message-fresh'), f.dir), /第1次/);
+  });
+}
+
+test('native status mappings remain specific to launch and message tools', async (t) => {
+  const f = await fixture(t);
+  assert.equal(await handleChildTool(result('wrong-launch-success', 'success', {
+    toolName: 'Agent', toolInput: { prompt: 'PRIVATE_PROMPT' },
+  }), f.dir), '');
+  assert.equal(await handleChildTool(result('wrong-message-launch', 'async_launched'), f.dir), '');
+});
+
 test('snake aliases, nested result, and functions.SendMessage are supported conservatively', async (t) => {
   const f = await fixture(t);
   assert.match(await handleChildTool({

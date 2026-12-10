@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZCode 有界恢复补丁：Start Plan 退避表 + 0.18.0 临时上游错误分类。
+ * ZCode 有界恢复补丁：Start Plan 退避表 + 0.18.0 分类 + 0.18.3 terminal 续跑。
  * 不修改流重放保护、工具执行、权限或取消逻辑；不是无限自动续跑。
  *
  * node scripts/patch-retry-table.mjs status | apply | revert [--json]
@@ -13,6 +13,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+import { terminalEdits } from './terminal-retry-patch.mjs';
 
 const DELAYS = [1000, 2000, 5000, 10000, 15000, 30000, 45000, ...Array(24).fill(60000)];
 const LEGACY_DELAYS = [1000, 2000, 5000, 10000, 15000, 30000, 45000, 60000, 60000, 60000];
@@ -58,7 +60,7 @@ const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function functionBodyEnd(text, openBrace) {
+export function functionBodyEnd(text, openBrace) {
   let depth = 0;
   let quote = '';
   let escaped = false;
@@ -89,7 +91,7 @@ function functionBodyEnd(text, openBrace) {
   throw new Error('分类器函数体未闭合；未做修改');
 }
 
-function registeredFunction(text, registration) {
+export function registeredFunction(text, registration) {
   const matches = [...text.matchAll(new RegExp(`${ID}\\((${ID}),"${registration}"\\)`, 'g'))];
   if (matches.length !== 1) throw new Error(`${registration}: 需要唯一注册，实际 ${matches.length} 处；未做修改`);
   const name = matches[0][1];
@@ -132,7 +134,7 @@ function classifierEdits(text) {
 }
 
 export function inspectBundle(text, version) {
-  if (!/^0\.(16|17)\.\d+$/.test(version) && version !== '0.18.0') throw new Error(`不支持 ZCode ${version}；未做修改`);
+  if (!/^0\.(16|17)\.\d+$/.test(version) && !['0.18.0', '0.18.3'].includes(version)) throw new Error(`不支持 ZCode ${version}；未做修改`);
   const tables = [];
   for (const match of text.matchAll(/([A-Za-z_$][\w$]*)=\[((?:\d+(?:e\d+)?)(?:,\d+(?:e\d+)?)+)\]/gi)) {
     const values = match[2].split(',').map(Number);
@@ -144,14 +146,15 @@ export function inspectBundle(text, version) {
   }
   if (!tables.length || tables.length > 2 || tables.some((table) => table.state === 'unsupported')) throw new Error('Start Plan 重试表缺失、未知或匹配数量异常；未做修改');
   const upstream = version === '0.18.0' ? classifierEdits(text) : { state: 'not-applicable', edits: [] };
-  return { version, tables, startPlan: tables.every((table) => table.state === 'patched') ? 'patched' : 'original', upstream };
+  const terminal = terminalEdits(text, version, { registeredFunction, functionBodyEnd });
+  return { version, tables, startPlan: tables.every((table) => table.state === 'patched') ? 'patched' : 'original', upstream, terminal };
 }
 
 export function patchBundle(text, version) {
   const status = inspectBundle(text, version);
   const edits = status.tables.filter((table) => table.state !== 'patched').map((table) => ({
     start: table.start, end: table.end, replacement: `${table.name}=${JSON.stringify(DELAYS)}`,
-  })).concat(status.upstream.edits);
+  })).concat(status.upstream.edits, status.terminal.edits);
   let patched = text;
   for (const edit of edits.sort((a, b) => b.start - a.start)) patched = patched.slice(0, edit.start) + edit.replacement + patched.slice(edit.end);
   inspectBundle(patched, version);
@@ -230,6 +233,7 @@ function applyBundle(file, manifestPath) {
   const hash = digest(bytes);
   const version = readVersion(file);
   const result = patchBundle(bytes.toString('utf8'), version);
+  new vm.Script(result.text, { filename: 'zcode.cjs' });
   if (result.changes === 0) {
     console.log('已是补丁状态，无需重复应用');
     return;
@@ -242,7 +246,7 @@ function applyBundle(file, manifestPath) {
   atomicWrite(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   if (digest(fs.readFileSync(file)) !== hash) throw new Error('客户端文件在操作期间变化；未做修改');
   atomicWrite(file, result.text, fs.statSync(file).mode);
-  console.log(`已应用 ${result.changes} 处修改；Start Plan 31 档；upstream classifier: ${version === '0.18.0' ? 'patched' : 'not-applicable'}`);
+  console.log(`已应用 ${result.changes} 处修改；Start Plan 31 档；upstream classifier: ${version === '0.18.0' ? 'patched' : 'not-applicable'}；terminal resume: ${version === '0.18.3' ? 'patched v2（等待 5/10/15/20/25 秒；各类故障最多 5 次）' : 'not-supported'}`);
   console.log('已保存独立版本备份。完全退出 ZCode（含托盘）后重新打开；不会重启或重提正在运行的任务。');
 }
 
@@ -256,11 +260,12 @@ function main() {
 
   const version = readVersion(file);
   const status = inspectBundle(fs.readFileSync(file, 'utf8'), version);
-  if (process.argv.includes('--json')) console.log(JSON.stringify({ version, startPlan: status.startPlan, tableCount: status.tables.length, upstream: status.upstream.state }));
+  if (process.argv.includes('--json')) console.log(JSON.stringify({ version, startPlan: status.startPlan, tableCount: status.tables.length, upstream: status.upstream.state, terminalResume: status.terminal.state, terminalResumeRevision: status.terminal.state === 'patched' ? 2 : status.terminal.state === 'outdated' ? 1 : null }));
   else {
     console.log(`ZCode ${version}: ${file}`);
     console.log(`Start Plan: ${status.startPlan}（${status.tables.length} 处；31 档，总延迟 1548 秒，另加请求耗时）`);
     console.log(`upstream classifier: ${status.upstream.state}（仅 0.18.0；保留原生流重放保护）`);
+    console.log(`terminal resume: ${status.terminal.state}（仅 0.18.3；v2 等待 5/10/15/20/25 秒，各类故障最多 5 次）`);
   }
 }
 

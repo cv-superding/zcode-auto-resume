@@ -68,12 +68,12 @@
 | --- | --- |
 | Agent / Task / SendMessage 可见失败，有稳定调用 ID | 独立计数，实际等待，再提示父模型重试 |
 | 未知 provider、配额或认证类工具失败 | 不套用 Stop 永久错误分类；仍受子任务预算及明确取消守卫约束 |
-| `accepted` / `queued` / `running` / `started` | 不当作子任务完成，不重置预算 |
+| `accepted` / `queued` / `running` / `started`；Agent / Task 的 `async_launched`；SendMessage 的 `status: "success"` | 启动或投递已接受，不当作子任务完成，不重置预算 |
 | 明确 `completed` / `succeeded` | 结束失败链，撤销未发提示、清零预算 |
 | 只有 `success: true` 或工具调用成功 | 不凭此认定子任务成功 |
 | 人工取消、明确权限拒绝、明确忙碌信号 | 否决该链，不发重试提示 |
 | 重复事件、缺少稳定 ID、身份不明确 | 去重或保守不处理 |
-| 父模型收到后台 FAILED，但没有工具钩子事件 | 依赖父模型遵循已注入协议；插件不自动为通知计时或记账 |
+| 父模型收到后台 FAILED，但没有工具钩子事件 | 0.18.3 的通知可唤醒或引导父模型，但跳过 `UserPromptSubmit`；恢复原代理的 `SendMessage` 仍由父模型发起，插件不自动为通知计时或记账 |
 | 原生终态失败完全绕过钩子 | 插件没有直接接管接口 |
 
 ## 安装与更新

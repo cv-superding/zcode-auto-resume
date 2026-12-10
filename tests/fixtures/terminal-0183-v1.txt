@@ -1,0 +1,275 @@
+/*zcode-auto-resume:terminal-0183:v1*/
+(()=>{
+function classifyTerminalFailure(error) {
+  const queue = [error];
+  const seen = new Set();
+  const text = [];
+  let transientStatus = false;
+  let brandedMagpie = false;
+  while (queue.length && seen.size < 32) {
+    const value = queue.shift();
+    if (typeof value === 'string') { text.push(value.slice(0, 4096)); continue; }
+    if (!value || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    const type = String(value.type ?? value.name ?? '').toLowerCase();
+    const code = String(value.code ?? value.providerCode ?? '').toLowerCase();
+    if (value.cancelled === true || value.aborted === true || /cancel|user.?stop|turn.?cancelled|manual.?stop/.test(`${type} ${code}`)) return { retryable: false, reason: 'cancelled' };
+    if (/auth|permission|forbidden|quota|billing|payment|insufficient|invalid.?request|invalid.?model|model.?not.?found|context.?exceed|content.?filter|safety|policy.?block/.test(`${type} ${code}`)) return { retryable: false, reason: 'permanent-provider-code' };
+    for (const key of ['status', 'statusCode', 'responseStatus', 'httpResponseStatus']) {
+      const status = Number(value[key]);
+      if (status >= 400 && status < 500 && ![408, 425, 429].includes(status)) return { retryable: false, reason: 'client-error' };
+      if ([408, 425, 429].includes(status) || status >= 500 && status <= 599) transientStatus = true;
+    }
+    if (value.providerId === 'magpie' && value.name === 'ProviderBusinessError' && value.code === 'PROVIDER_BUSINESS_ERROR'
+      && /^openai_error$/i.test(String(value.providerMessage ?? value.message).trim())) brandedMagpie = true;
+    for (const key of ['name', 'type', 'code', 'message', 'providerMessage', 'providerCode', 'reason', 'statusMessage', 'responseBodySummary']) {
+      if (typeof value[key] === 'string') text.push(value[key].slice(0, 4096));
+    }
+    for (const key of ['cause', 'context', 'error', 'details', 'attribution', 'adapterError']) {
+      if (value[key] && (typeof value[key] === 'object' || typeof value[key] === 'string')) queue.push(value[key]);
+    }
+  }
+  const summary = text.join(' ');
+  if (/abort|cancel|user[_ -]?stop|unauthor|forbidden|auth(?:entication|orization)?[_ -]?(?:fail|error)|invalid.{0,24}(?:api[_ -]?key|credential)|quota|billing|payment|insufficient.{0,20}(?:balance|funds)|model.{0,20}not[_ -]?(?:found|exist)|unknown[_ -]?model|context.{0,20}(?:length|limit|exceed)|invalid[_ -]?request|policy[_ -]?(?:block|reject)|safety|content[_ -]?filter|认证|鉴权|余额不足|配额|上下文.{0,10}(?:超限|过长)|模型不存在|主动停止/i.test(summary)) {
+    return { retryable: false, reason: 'permanent-or-cancelled' };
+  }
+  const transientText = /upstream.{0,80}(?:temporarily unavailable|unavailable|overloaded|interrupted|disconnect|reset)|(?:service|model).{0,12}temporarily unavailable|temporarily unavailable|no (?:healthy|available) (?:upstream|provider|route)|system busy|系统繁忙|上游服务暂时不可用|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|network error|socket hang up|connection (?:reset|closed)|timed? ?out|stream.{0,30}(?:interrupted|ended unexpectedly|closed)/i.test(summary);
+  return { retryable: transientStatus || transientText || brandedMagpie, reason: transientStatus ? 'transient-status' : brandedMagpie ? 'magpie-business-error' : transientText ? 'transient-message' : 'unclassified' };
+}
+function createTerminalRetryController({ readSettings, isCurrent = () => true, isIdle = () => true, submit, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, report = () => {} }) {
+  let attempts = 0;
+  let startedAt = null;
+  let failedTurnId = null;
+  let pendingAt = null;
+  let timer = null;
+  let epoch = 0;
+  let resetToken;
+  let active = false;
+  let lastReason = 'idle';
+  const seen = new Set();
+  const prompt = '[zcode-auto-resume:terminal] 上一轮因上游临时故障中断。请从现有会话继续完成任务，不要重做已完成的工作。先核对已有输出和工具执行状态；操作结果未知时先查询确认，不要盲目重发写入、提交、付款、删除等可能已执行的操作。';
+  function settings() {
+    try {
+      const value = readSettings();
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return { enabled: false, resetToken: 0 };
+      const enabled = value.enabled !== false && value.terminalRetryEnabled !== false && !(Number(value.pausedUntil) > now());
+      return {
+        enabled,
+        delay: Math.max(100, Math.min(60000, Number(value.terminalRetryDelaySec ?? 5) * 1000 || 5000)),
+        max: Math.max(0, Math.min(20, Math.floor(Number(value.terminalRetryMaxAttempts ?? 5) || 0))),
+        maxAge: Math.max(5000, Math.min(3600000, Number(value.terminalRetryMaxAgeSec ?? 300) * 1000 || 300000)),
+        resetToken: value.terminalRetryResetAt ?? 0,
+      };
+    } catch { return { enabled: false, resetToken: 0 }; }
+  }
+  function notify(event) { try { report({ event, ...status() }); } catch { /* Reporting must never affect a turn. */ } }
+  function stopTimer() { if (timer !== null) clearTimer(timer); timer = null; pendingAt = null; }
+  function invalidate(reason = 'invalidated') {
+    epoch += 1;
+    stopTimer();
+    active = false;
+    attempts = 0;
+    startedAt = null;
+    failedTurnId = null;
+    seen.clear();
+    lastReason = reason;
+    notify('cancelled');
+  }
+  function status() { return { attempts, startedAt, failedTurnId, pendingAt, active, reason: lastReason }; }
+  function eligible(config) {
+    if (!config.enabled || config.resetToken !== resetToken || !isCurrent()) return false;
+    return startedAt !== null && now() - startedAt < config.maxAge && attempts < config.max;
+  }
+  function arm(token) {
+    const remaining = Math.max(0, pendingAt - now());
+    timer = setTimer(() => { timer = null; tick(token).catch(() => invalidate('scheduler-error')); }, Math.min(250, remaining));
+    timer?.unref?.();
+  }
+  async function tick(token) {
+    if (token !== epoch) return;
+    const config = settings();
+    if (!eligible(config)) { invalidate(config.enabled ? 'expired-or-reset' : 'disabled-or-paused'); return; }
+    if (now() < pendingAt) { arm(token); return; }
+    if (!isIdle()) { invalidate('superseded-or-busy'); return; }
+    pendingAt = null;
+    active = true;
+    attempts += 1;
+    lastReason = 'submitting';
+    notify('attempt');
+    let admission;
+    try {
+      admission = await submit(prompt, { requireIdle: true, inputSource: 'auto-resume-terminal', inputVisibility: 'model-only' });
+    } catch (error) {
+      if (token !== epoch) return;
+      active = false;
+      failed({ turnId: 'admission-' + epoch + '-' + attempts, error });
+      return;
+    }
+    if (token !== epoch) return;
+    if (!admission || admission.kind !== 'started' || !admission.completion || !admission.turnId) {
+      invalidate('admission-rejected');
+      return;
+    }
+    lastReason = 'running';
+    notify('started');
+    Promise.resolve(admission.completion).then(
+      () => { if (token === epoch) succeeded(); },
+      error => { if (token === epoch) { active = false; failed({ turnId: String(admission.turnId), error }); } },
+    ).catch(() => invalidate('completion-observer-error'));
+  }
+  function failed({ turnId, error }) {
+    const id = String(turnId ?? '');
+    if (!id || seen.has(id)) return false;
+    const verdict = classifyTerminalFailure(error);
+    if (!verdict.retryable) { invalidate(verdict.reason); return false; }
+    const config = settings();
+    if (startedAt === null) { startedAt = now(); resetToken = config.resetToken; }
+    if (!eligible(config)) { stopTimer(); active = false; lastReason = 'limit-or-disabled'; notify('exhausted'); return false; }
+    if (seen.size >= 100) { invalidate('event-limit'); return false; }
+    seen.add(id);
+    stopTimer();
+    active = false;
+    failedTurnId = id;
+    pendingAt = now() + config.delay;
+    lastReason = verdict.reason;
+    notify('scheduled');
+    arm(epoch);
+    return true;
+  }
+  function succeeded() { invalidate('succeeded'); }
+  return { failed, succeeded, invalidate, status };
+}
+function installTerminalRetryPrototype(prototype) {
+  const entries = new WeakMap();
+  const automatic = 'auto-resume-terminal';
+  function entry(owner) {
+    let value = entries.get(owner);
+    if (value) return value;
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const os = require('node:os');
+    let directory = process.env.ZCODE_AUTO_RESUME_DATA || process.env.ZCODE_PLUGIN_DATA;
+    if (!directory) {
+      const base = path.join(os.homedir(), '.zcode', 'cli', 'plugins', 'data');
+      let candidates = [];
+      try { candidates = fs.readdirSync(base).filter(name => name.startsWith('zcode-auto-resume@') && fs.statSync(path.join(base, name)).isDirectory()); } catch { /* Standalone CLI install. */ }
+      directory = candidates.length === 1 ? path.join(base, candidates[0]) : candidates.length === 0 ? path.join(os.homedir(), '.zcode', 'auto-resume') : null;
+    }
+    value = { controller: null, foregroundExecutionId: null, restrictions: null, serial: 0, generation: 0, release: null };
+    const sessionId = owner.sessionId;
+    function readSettings() {
+      if (!directory) return { enabled: false };
+      function json(name) {
+        try {
+          const value = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
+          if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid terminal retry settings');
+          return value;
+        } catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
+      }
+      const config = json('config.json');
+      const state = json('state.json');
+      return { ...config, enabled: config.enabled !== false && state.enabled !== false, pausedUntil: state.pausedUntil, terminalRetryResetAt: state.terminalRetryResetAt };
+    }
+    function idle() {
+      return !owner.shuttingDown && !owner.shutdownSignal?.aborted && !owner.hasActiveOrQueuedTurnWork();
+    }
+    const controller = createTerminalRetryController({
+      readSettings,
+      isCurrent: () => owner.sessionId === sessionId && !owner.shuttingDown && !owner.shutdownSignal?.aborted,
+      isIdle: idle,
+      submit: (text, options) => {
+        // No await between this check and native reservation/admission: never take a V4 lease.
+        if (!idle()) return { kind: 'rejected', reason: 'busy' };
+        return owner.admitPrompt(text, undefined, { ...options, ...value.restrictions });
+      },
+      report: snapshot => {
+        if (snapshot.event === 'scheduled' && !value.release && owner.trackResidencyBlockingWork) {
+          let release;
+          const held = new Promise(resolve => { release = resolve; });
+          value.release = release;
+          owner.trackResidencyBlockingWork(held);
+        }
+        if (['cancelled', 'exhausted'].includes(snapshot.event) && value.release) {
+          value.release();
+          value.release = null;
+        }
+        owner.logger?.info?.('Auto-resume terminal recovery', { event: 'auto_resume.terminal.' + snapshot.event, sessionId, attempts: snapshot.attempts, pendingAt: snapshot.pendingAt, reason: snapshot.reason });
+        if (!directory) return;
+        const folder = path.join(directory, 'terminal-status');
+        fs.mkdirSync(folder, { recursive: true });
+        const target = path.join(folder, String(sessionId).replace(/[^a-z0-9_.-]/gi, '_') + '.json');
+        const temp = target + '.' + process.pid + '.tmp';
+        try {
+          fs.writeFileSync(temp, JSON.stringify({ ...snapshot, sessionId, pid: process.pid, updatedAt: Date.now() }));
+          fs.renameSync(temp, target);
+        } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+      },
+    });
+    value.controller = controller;
+    entries.set(owner, value);
+    owner.shutdownSignal?.addEventListener('abort', () => controller.invalidate('session-closed'), { once: true });
+    return value;
+  }
+  for (const name of ['executeTurn', 'admitPrompt', 'enqueueDeferredInput', 'steerTurn']) {
+    const original = prototype[name];
+    prototype[name] = function (...args) {
+      const source = name === 'executeTurn' || name === 'admitPrompt' ? args[2]?.inputSource : args[0]?.inputSource;
+      const value = entries.get(this);
+      if (value && source !== automatic) {
+        value.generation += 1;
+        value.controller.invalidate('real-input');
+      }
+      return original.apply(this, args);
+    };
+  }
+  const execute = prototype.executeTurnCommand;
+  prototype.executeTurnCommand = function (...args) {
+    const options = args[2] || {};
+    if (options.inputSource === automatic) {
+      const value = entries.get(this);
+      if (value) value.foregroundExecutionId = this.activeForegroundExecution?.foregroundExecutionId;
+    }
+    // Ordinary Desktop input carries the native intent origin; every automated
+    // delivery path requires its own authorization and stays untouched.
+    const intent = options.intent;
+    const ordinary = intent?.inputOrigin === 'desktop' && intent.kind === 'sendText'
+      && !options.inputSource && !options.automationId && !options.offPeakTaskId && !options.offPeakExecutionId
+      && !options.backgroundSubagentResultConsumed && !options.workflowResultConsumed && !options.modelExecution
+      && !intent.source && !intent.botGroupSource && !intent.botDeliveryTarget;
+    if (!ordinary) return execute.apply(this, args);
+    let value;
+    try {
+      const selection = options.intent?.modelSelection
+        ?? ('executionSelection' in options ? options.executionSelection : this.getSessionModelSelection?.());
+      if (!selection || typeof selection.providerId !== 'string' || !selection.providerId
+        || typeof selection.modelId !== 'string' || !selection.modelId) return execute.apply(this, args);
+      const executionSelection = structuredClone(selection);
+      value = entry(this);
+      value.foregroundExecutionId = this.activeForegroundExecution?.foregroundExecutionId;
+      value.restrictions = { executionSelection, ...(options.toolDisallowlist ? { toolDisallowlist: [...options.toolDisallowlist] } : {}) };
+    } catch { return execute.apply(this, args); }
+    const id = String(args[3]?.turnId ?? options.inputId ?? ('native-' + ++value.serial));
+    const generation = value.generation;
+    return Promise.resolve(execute.apply(this, args)).then(
+      result => { if (generation === value.generation) value.controller.succeeded(); return result; },
+      error => {
+        if (generation === value.generation && !options.abortSignal?.aborted) value.controller.failed({ turnId: id, error });
+        throw error;
+      },
+    );
+  };
+  const stop = prototype.stopActiveForegroundExecution;
+  prototype.stopActiveForegroundExecution = function (options = {}) {
+    const result = stop.call(this, options);
+    const value = entries.get(this);
+    if (value && (result.kind === 'stopped' || result.kind === 'idle'
+      && (options.expectedForegroundExecutionId === undefined || options.expectedForegroundExecutionId === value.foregroundExecutionId))) {
+      value.generation += 1;
+      value.controller.invalidate('manual-stop');
+    }
+    return result;
+  };
+}
+installTerminalRetryPrototype(t);
+})();
+/*zcode-auto-resume:terminal-0183:end*/

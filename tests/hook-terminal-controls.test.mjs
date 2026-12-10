@@ -39,6 +39,55 @@ function fixture(t, overrides = {}) {
   };
 }
 
+for (const message of [
+  'Upstream response stream was interrupted',
+  'Unable to forward upstream stream',
+  'Upstream request failed, please try again later',
+]) {
+  test(`Stop retries surfaced upstream failures: ${message}`, (t) => {
+    const f = fixture(t);
+    const output = f.run({ hookEventName: 'Stop', sessionId: 'foreground-session', responseText: message });
+    assert.notEqual(output, '', 'surfaced upstream failure must request continuation');
+    assert.equal(JSON.parse(output).decision, 'block');
+    assert.equal(f.state().sessions['foreground-session'].count, 1);
+  });
+}
+
+for (const message of [
+  'Upstream response stream was interrupted',
+  'Unable to forward upstream stream',
+]) {
+  for (const format of ['plain', 'nested', 'blocks']) {
+    test(`Stop ignores normal discussion of upstream stream failures (${format}): ${message}`, (t) => {
+      const f = fixture(t);
+      const prompt = `${message} 是什么意思？`;
+      const entry = format === 'plain' ? { role: 'user', content: prompt }
+        : { message: { role: 'user', content: format === 'nested' ? prompt : [{ type: 'text', text: prompt }] } };
+      f.write('transcript.jsonl', entry);
+      const output = f.run({
+        hookEventName: 'Stop', sessionId: 'foreground-session',
+        transcriptPath: path.join(f.dir, 'transcript.jsonl'),
+        responseText: `“${message}”表示上游流转发失败。`,
+      });
+      assert.equal(output, '', 'explaining a quoted error is not a failed request');
+      const saved = fs.existsSync(path.join(f.dir, 'state.json')) ? f.state().sessions['foreground-session'] : undefined;
+      assert.equal(saved?.count ?? 0, 0, 'discussion must not consume a retry');
+    });
+  }
+
+  test(`Stop still retries an upstream stream banner after an ordinary prompt: ${message}`, (t) => {
+    const f = fixture(t);
+    f.write('transcript.jsonl', { role: 'user', content: 'Inspect the next item.' });
+    const output = f.run({
+      hookEventName: 'Stop', sessionId: 'foreground-session',
+      transcriptPath: path.join(f.dir, 'transcript.jsonl'), responseText: message,
+    });
+    assert.notEqual(output, '', 'ordinary work followed by a failure must still request continuation');
+    assert.equal(JSON.parse(output).decision, 'block');
+    assert.equal(f.state().sessions['foreground-session'].count, 1);
+  });
+}
+
 test('status exposes five escalating terminal waits without age expiry, separately from Stop counts', (t) => {
   const f = fixture(t);
   assert.equal(JSON.parse(f.stop()).decision, 'block');
