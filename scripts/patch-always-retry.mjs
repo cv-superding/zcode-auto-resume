@@ -38,7 +38,9 @@ const BACKOFF_SIGNATURE = new RegExp(
   `function (${ID})\\((${ID}),(${ID}),(${ID})\\)\\{let ${ID}=\\2\\.baseDelayMs\\*\\2\\.backoffFactor\\*\\*Math\\.max\\(0,\\3-1\\)`,
 );
 
-const helperSource = () => [
+const normalizeEol = value => value.replace(/\r\n/g, '\n');
+
+const helperSource = () => normalizeEol([
   MARKER,
   alwaysRetryFailure.toString(),
   shouldForceRetry.toString(),
@@ -46,7 +48,7 @@ const helperSource = () => [
   'function __zcodeAutoResumeForcedRetry(request){return shouldForceRetry(request)}',
   'function __zcodeAutoResumeLinearDelay(attempt){return linearRetryDelayMs(attempt)}',
   END_MARKER,
-].join('\n');
+].join('\n'));
 
 function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -79,8 +81,7 @@ export function inspectBundle(text, version) {
   const hasEnd = text.includes(END_MARKER);
   if (hasMarker !== hasEnd) throw new Error('发现残缺 always-retry 标记；未做修改');
   if (hasMarker) {
-    const helper = helperSource();
-    if (text.split(MARKER).length !== 2 || !text.includes(helper)) throw new Error('always-retry 补丁内容与标记不一致；未做修改');
+    if (text.split(MARKER).length !== 2 || !normalizeEol(text).includes(helperSource())) throw new Error('always-retry 补丁内容与标记不一致；未做修改');
     if (!text.includes('__zcodeAutoResumeNativeRetryDecision(') || !text.includes('__zcodeAutoResumeLinearDelay(')) {
       throw new Error('always-retry 补丁缺少包装函数；未做修改');
     }

@@ -52,7 +52,7 @@ always-retry: patched（上游抖动强制重试，线性 5/10/15/…/50 秒，�
 单元 / 集成：
 
 ```text
-node --test tests/*.test.mjs   →  295 tests, 295 pass, 0 fail
+node --test tests/*.test.mjs   →  299 tests, 299 pass, 0 fail
 node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 ```
 
@@ -64,8 +64,34 @@ node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 | `flaky`：第 1 次 400，第 2 次正常返回 | 间隔 5.08s 后重试，回合 `exit 0` 正常完成 |
 | `auth`：401 invalid api key | 只请求 1 次即停 |
 | `context`：400 context length exceeded | 只请求 1 次即停 |
+| `empty`：200 但零内容（finishReason=other） | 补丁前 2 次请求即失败；补丁后 22 次请求、331 秒才最终报错 |
 
 复现命令见 §5；`tests/e2e/patched-artifact.test.mjs` 还会直接从已打补丁的 `zcode.cjs` 切出判定/退避函数在 `vm` 里回归（防止“补丁在、行为变”）。
+
+### 2.5 空响应续跑（2026-12-11 新增，第二个口子）
+
+线上真实故障：子代理第 4 轮，`provider=magpie model=group/xingchi-gpt6 reason=empty_model_response`，界面只显示「模型未返回任何内容」。
+
+日志证据（`C:\Users\29436\.zcode\cli\log\zcode-2026-12-11.jsonl`）：
+
+```text
+10:20:53 model.sdk.stream.suspicious_empty → model.request.failed → model.retry.scheduled（5s，请求层补丁生效）
+10:20:58 第二次尝试
+10:21:04 model.request.completed → model.runtime.stream.suspicious_empty → turn.failed
+```
+
+即：第一次空响应被请求层重试了；第二次空响应是在流“成功完成”之后才校验出来的，检查点在重试循环之外，所以没有第二次机会。
+
+修法：`lib/empty-response-retry.mjs` + `scripts/patch-empty-response-retry.mjs`（marker `empty-response-retry:0.18.4:v2`）。
+
+- 把 `empty_model_response` 接入客户端自带的 `streamRecoveryRetryCount` 续跑通道（`$pi`），空响应不再受 `turnNumber > 0` 限制（首轮也能续跑）。
+- 把延迟表 `jpi` 从 5 档扩到 10 档：5/10/15/20/25/30/35/40/45/50 秒。
+- 每次续跑会丢弃上一轮的 assistant 占位消息，不会把空回合写进上下文。
+- 实测：假上游一直返回空流时，22 次请求 / 331 秒后失败（10 次回合级续跑，每轮内部还有一次请求层重试），不是死循环。
+
+### 2.6 补丁脚本的换行健壮性
+
+`git checkout` 把工作区在 CRLF/LF 之间切换后，`Function.prototype.toString()` 会带上 `\r\n`，导致 helper 比对误报“补丁内容与标记不一致”。两个补丁脚本现在都在比对前统一 `\r\n → \n`。
 
 新增 `tests/always-retry-patch.test.mjs`（7 个用例）：补丁幂等、loop detected/upstream failed/协议异常强制重试、取消/上下文/鉴权/配额/模型不存在不重试、attempt 上限、线性退避与 retry-after、版本与残缺 marker 拒绝。
 
@@ -74,10 +100,11 @@ node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 | 项 | 状态 |
 | --- | --- |
 | 请求层 always-retry | 已 apply；已用真实 CLI + 假上游端到端验证 10 次重试 |
+| 空响应 empty-response | 已 apply（v2）；假上游实测 22 次请求 / 331 秒才最终失败 |
 | 插件缓存 | 已升到 `0.2.0`（`plugins install zcode-auto-resume@zcode-auto-resume-local`），hooks=5、skills=1、commands=1 |
 | cron 补丁（app.asar） | 代码与测试已通过，**未对本机 app.asar 执行 apply**；风险高于收益，留作可选 |
-| 真实上游故障 | 假上游已证明路径成立；真实 `loop detected` 需自然复现，重启客户端后观察日志 |
-| GitHub push | 已推送 `fix/upstream-retry-018`（提交 `665d52f`），本轮测试补充见 §6 |
+| 真实上游故障 | 假上游已证明路径成立；真实 `empty_model_response` 已自然复现一次，重启后观察是否还会立刻失败 |
+| GitHub push | `main` + `v0.2.0` 已推送；空响应补丁见后续提交 |
 
 ## 4. 决策记录（血泪教训，别回退）
 
@@ -99,7 +126,11 @@ node scripts/patch-always-retry.mjs status     # original | patched
 node scripts/patch-always-retry.mjs apply      # 备份 + 打补丁（本机已执行）
 node scripts/patch-always-retry.mjs revert     # 精确还原
 
-node --test tests/*.test.mjs                   # 295 通过
+node scripts/patch-empty-response-retry.mjs status   # 空响应续跑（本机已执行）
+node scripts/patch-empty-response-retry.mjs apply
+node scripts/patch-empty-response-retry.mjs revert
+
+node --test tests/*.test.mjs                   # 299 通过
 node --test tests/e2e/patched-artifact.test.mjs # 对已打补丁的客户端做逻辑回归
 
 # 端到端（会启动本地假上游和一个隔离的 CLI 进程；约 4.6 分钟 / 默认 10 次重试）
@@ -107,6 +138,7 @@ node tests/e2e/run-e2e.mjs                    # loop detected：期望 11 次请
 node tests/e2e/run-e2e.mjs --retries 1        # 冒烟：期望 2 次请求
 node tests/e2e/run-e2e.mjs --mode flaky       # 第 1 次失败、第 2 次成功，期望 exit 0
 node tests/e2e/run-e2e.mjs --mode auth        # 鉴权失败：期望只请求 1 次
+node tests/e2e/run-e2e.mjs --mode empty       # 空响应：期望 >= 11 次请求后才失败（约 5.5 分钟）
 node tests/e2e/run-e2e.mjs --mode context     # 上下文超限：期望只请求 1 次
 
 # 插件更新（必须在仓库根目录执行）

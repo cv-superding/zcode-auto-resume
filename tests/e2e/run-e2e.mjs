@@ -134,18 +134,25 @@ function fail(message, details) {
   process.exitCode = 1;
 }
 
-const expectedHits = mode === 'loop' ? retries + 1 : mode === 'flaky' ? okAfter + 1 : 1;
+const expectedHits = mode === 'loop' ? retries + 1 : mode === 'flaky' ? okAfter + 1 : mode === 'empty' ? null : 1;
 try {
   await waitForServer();
   const result = await runZcode();
   const hits = readHits();
   const intervals = hits.slice(1).map((hit, index) => hit.at - hits[index].at);
   const summary = [
-    `模式 ${mode}，期望请求 ${expectedHits} 次，实际 ${hits.length} 次`,
+    `模式 ${mode}，期望请求 ${expectedHits === null ? '>= ' + (retries + 1) : expectedHits} 次，实际 ${hits.length} 次`,
     `总耗时 ${(result.elapsedMs / 1000).toFixed(1)}s，退出码 ${result.code}`,
     `间隔(ms)：${intervals.join(', ') || '无'}`,
   ];
-  if (hits.length !== expectedHits) {
+  if (mode === 'empty') {
+    if (hits.length < retries + 1) fail('空响应续跑次数不足', [...summary, result.output.slice(-1500)]);
+    else if (!/no text/i.test(result.output)) fail('最终报错不是空响应', [...summary, result.output.slice(-1500)]);
+    else {
+      console.log('PASS: 空响应被续跑，最终仍为空才失败（含每次尝试的内部重试）');
+      console.log(summary.join('\n'));
+    }
+  } else if (hits.length !== expectedHits) {
     fail('请求次数不符', [...summary, result.output.slice(-1500)]);
   } else if (mode === 'loop') {
     const expected = intervals.map((_, index) => 5000 * (index + 1));

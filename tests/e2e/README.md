@@ -23,6 +23,7 @@ node tests/e2e/run-e2e.mjs --retries 2         # 快速冒烟，期望 3 次请�
 node tests/e2e/run-e2e.mjs --mode flaky        # 第 1 次失败后恢复，期望 exit 0
 node tests/e2e/run-e2e.mjs --mode auth         # 401，期望只请求 1 次
 node tests/e2e/run-e2e.mjs --mode context      # 上下文超限，期望只请求 1 次
+node tests/e2e/run-e2e.mjs --mode empty        # 200 但零内容，期望 >= 11 次请求（约 5.5 分钟）
 ```
 
 `--port`、`--cjs`、`--builtin`、`--ok-after` 可覆盖默认值。
@@ -32,6 +33,7 @@ node tests/e2e/run-e2e.mjs --mode context      # 上下文超限，期望只请�
 - `loop`：请求次数 = 重试次数 + 1；相邻请求间隔应接近 5/10/15/…/50 秒（容差 ±2.5s）。
 - `flaky`：请求次数 = `ok-after + 1`，进程退出码 0。
 - `auth` / `context`：只请求 1 次；确定性失败不值得等 4.6 分钟。
+- `empty`：至少 11 次请求；最终报错应包含 `no text`。每次回合级续跑内部还可能有一次请求层重试，所以实际请求数会高于 11（实测 22 次 / 331 秒）。
 
 ## 额外的逻辑回归
 

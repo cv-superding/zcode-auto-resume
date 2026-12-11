@@ -272,19 +272,22 @@ git diff --check
 
 测试覆盖纯 reducer、10 次线性预算、接受/完成区分、实际 Node hook 输出格式、并发去重、等待取消、会话隔离、迟到事件、不同代理不合链、损坏存储 fail closed、控制失败与工具正文不落盘。测试使用临时目录和缩短的等待，不修改实际客户端。
 
-**验证层级**：`tests/*.test.mjs` 是单元/子进程层；`tests/e2e/` 用本地假上游 + 隔离数据目录真跑 `zcode` CLI，能证明“请求被重发了几次、间隔多少、上游恢复后能否跑完”。2026-12-11 实测：`loop detected` 触发 11 次请求（首次 + 10 次重试，5→50 秒线性），`flaky` 模式重试后回合正常完成，401 与上下文超限只请求 1 次。真实 provider 的自然抖动仍建议看日志复核。
+**验证层级**：`tests/*.test.mjs` 是单元/子进程层；`tests/e2e/` 用本地假上游 + 隔离数据目录真跑 `zcode` CLI，能证明“请求被重发了几次、间隔多少、上游恢复后能否跑完”。2026-12-11 实测：`loop detected` 触发 11 次请求（首次 + 10 次重试，5→50 秒线性），`flaky` 模式重试后回合正常完成，401 与上下文超限只请求 1 次；空响应模式在补丁前 2 次即失败，补丁后续跑 22 次请求、331 秒才最终报错。真实 provider 的自然抖动仍建议看日志复核。
 
 ## 请求层补丁与历史脚本
 
 本次版本的核心是请求层补丁 [patch-always-retry.mjs](scripts/patch-always-retry.mjs)：它把原生重试判定包一层「强制再试」，并把退避改成线性 5/10/15/…/50 秒，尝试上限沿用原生 `maxAttempts`（默认 11 = 首次 + 10 次重试）。插件缓存装好后再执行 `apply`，重启客户端生效；`revert` 用哈希校验过的备份精确还原。
 
-`status` / `apply` / `revert` 都会先做版本与锚点校验：只对 **0.18.4**、且锚点唯一的 bundle 动手；任何不一致（版本变了、已被别的补丁改过、marker 残缺）都直接拒绝，不写盘。
+第二处是 [patch-empty-response-retry.mjs](scripts/patch-empty-response-retry.mjs)：上游有时会「正常结束但零内容」（`finishReason=other`、文本/工具/token 全为 0），这条错误在流结束后才校验，落在请求重试循环之外，默认一次就整轮失败。补丁把 `empty_model_response` 接入客户端自带的 `streamRecoveryRetryCount` 续跑通道，并把延迟表从 5 档扩到 10 档（5/10/15/…/50 秒）。
+
+`status` / `apply` / `revert` 都会先做版本与锚点校验：只对 **0.18.4**、且锚点唯一的 bundle 动手；任何不一致（版本变了、已被别的补丁改过、marker 残缺）都直接拒绝，不写盘。helper 比对按统一换行处理，仓库在 CRLF/LF 之间切换不会误判。
 
 仓库另外保留若干独立补丁脚本，都需要显式执行，不属于插件安装步骤：
 
 | 脚本 | 作用 | 适用 |
 | --- | --- | --- |
 | `patch-always-retry.mjs` | 模型请求失败强制重试，线性 5–50 秒，最多 10 次 | 0.18.4 |
+| `patch-empty-response-retry.mjs` | 上游返回 200 但零内容时续跑，最多 10 次，线性 5–50 秒 | 0.18.4 |
 | `patch-cron-terminal-retry.mjs` | 定时自动化 run 终态失败时，在同一 task 下新建 run 续跑，最多 10 次；仅在证明确实没执行过工具时重试 | 4.2.0 desktop + 0.18.4 |
 | `patch-retry-table.mjs` | Start Plan 重试表扩到 31 档等待（累计约 25.8 分钟） | 0.16.x / 0.17.x |
 | `patch-pending-admission-retry.mjs` / `patch-start-plan-admission-retry.mjs` | admission 拥塞重试 | 0.18.x |

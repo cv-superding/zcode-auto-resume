@@ -60,12 +60,22 @@ function sse(res, text) {
   res.end();
 }
 
+function sseEmpty(res) {
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  send('message_start', { type: 'message_start', message: { id: 'msg_empty', type: 'message', role: 'assistant', model: 'mock', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+  send('message_delta', { type: 'message_delta', delta: { stop_reason: 'other', stop_sequence: null }, usage: { output_tokens: 0 } });
+  send('message_stop', { type: 'message_stop' });
+  res.end();
+}
+
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', chunk => { body += chunk; });
   req.on('end', () => {
     hits += 1;
     record({ n: hits, at: Date.now(), method: req.method, url: req.url, bytes: body.length, mode });
+    if (mode === 'empty') return sseEmpty(res);
     if (mode === 'flaky' && hits > okAfter) return sse(res, 'ok after ' + hits + ' attempts');
     const failure = FAILURES[mode] || FAILURES.loop;
     res.writeHead(failure.status, { 'content-type': 'application/json' });
