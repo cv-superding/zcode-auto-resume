@@ -11,11 +11,11 @@
         "source": "directory",
         "path": "."
       },
-      "description": "当回合因「系统繁忙」等临时错误、输出截断或空响应中断时，自动注入继续指令恢复任务。",
+      "description": "上游抖动自动重试（最多 10 次），Stop/子智能体双兜底，支持精确回退。",
       "description_i18n": {
-        "zh-CN": "当回合因「系统繁忙」等临时错误、输出截断或空响应中断时，自动注入继续指令恢复任务。"
+        "zh-CN": "上游抖动自动重试（最多 10 次），Stop/子智能体双兜底，支持精确回退。"
       },
-      "version": "0.1.0",
+      "version": "0.2.0",
       "author": {
         "name": "zcode-auto-resume contributors"
       },

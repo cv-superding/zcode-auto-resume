@@ -39,7 +39,7 @@ function harness(overrides = {}) {
 
 test('all terminal errors are retry candidates regardless of provider classification', () => {
   for (const error of [
-    unavailable(), new Error('unknown'), new Error('openai_error'), new Error('Model unavailable'),
+    unavailable(), new Error('Upstream request failed'), new Error('unknown'), new Error('openai_error'), new Error('Model unavailable'),
     new Error('model not found'), { statusCode: 401 }, { statusCode: 403 }, { statusCode: 429 }, { statusCode: 503 },
     { type: 'authentication_error' }, { code: 'insufficient_quota' }, { type: 'MODEL_NOT_FOUND' },
     { retryable: false, message: 'Generation did not complete' }, { name: 'AbortError', message: 'request timeout' },
@@ -53,6 +53,17 @@ test('explicit cancellation and permission refusal still veto recovery even insi
     { cancelled: true }, { code: 'MANUAL_STOP' }, { code: 'TOOL_PERMISSION_DENIED' },
     { code: 'APPROVAL_REJECTED' }, new Error('User denied tool permission'),
   ]) assert.equal(classifyTerminalFailure({ message: 'Turn execution failed', cause: error }).retryable, false);
+});
+
+test('screenshot error Upstream request failed enters the five-second terminal retry path', async () => {
+  const h = harness();
+  assert.equal(h.controller.failed({ turnId: 'screenshot-upstream-failure', error: new Error('Upstream request failed') }), true);
+  assert.equal(h.controller.status().reason, 'terminal-failure');
+  await h.advance(4999);
+  assert.equal(h.calls.length, 0);
+  await h.advance(1);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].options.inputSource, 'auto-resume-terminal');
 });
 
 test('fresh continuation waits exactly five seconds and never replays original content', async () => {

@@ -1,7 +1,7 @@
 {
   "name": "zcode-auto-resume",
-  "version": "0.1.0",
-  "description": "纯插件：Stop 钩子处理匹配的临时错误、截断和空回复；子智能体可见失败使用独立的最多 5 次线性退避提示协议，由父模型继续同一子任务。支持取消/暂停/重置，不修改客户端，不保证不可见终态失败恢复。",
+  "version": "0.2.0",
+  "description": "当模型请求遇到上游抖动（loop detected / upstream request failed / 5xx / 超时 / 网络错误）时自动重试：客户端补丁按 5/10/15/…/50 秒线性退避、最多 10 次，沿用同一 provider 与模型；Stop 钩子与子智能体提示协议再兜底 10 次。附可精确回退的客户端补丁工具。",
   "author": {
     "name": "zcode-auto-resume contributors"
   },

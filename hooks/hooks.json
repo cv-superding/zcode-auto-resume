@@ -47,7 +47,7 @@
             "type": "process",
             "command": "node",
             "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
-            "timeoutMs": 330000,
+            "timeoutMs": 660000,
             "statusMessage": "auto-continue: 核对子任务接受与完成状态"
           }
         ]
@@ -61,7 +61,7 @@
             "type": "process",
             "command": "node",
             "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
-            "timeoutMs": 330000,
+            "timeoutMs": 660000,
             "statusMessage": "auto-continue: 有界等待后提示父代理重试同一子任务"
           }
         ]

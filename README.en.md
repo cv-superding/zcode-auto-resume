@@ -4,7 +4,7 @@
 
 <h2 align="center">zcode-auto-resume</h2>
 
-<p align="center"><em>Pure ZCode plugin: Stop content recovery plus a bounded retry protocol for visible child-agent failures. No client modification.</em></p>
+<p align="center"><em>Upstream noise no longer stops the turn: request-level retries (up to 10) plus Stop and child fallbacks, with an exact revert path.</em></p>
 
 <p align="center"><a href="README.md">中文</a> · <a href="README.en.md">English</a></p>
 
@@ -21,9 +21,10 @@ For interruptions such as “system busy”, rate limits and request timeouts, t
 **Two important distinctions:**
 
 - **Stop path:** classifies transient-error text, truncated output or an empty response received when the turn ends, then asks the model to continue after backoff.
-- **Child-task path:** recognizes failures surfaced by Agent / Task / SendMessage hooks, waits **5 / 10 / 15 / 20 / 25 seconds by default, for up to five retries excluding the initial call**, then injects context asking the parent model to continue the same task. **The plugin waits and emits an instruction; it does not natively resubmit the tool call.**
+- **Request layer (the important one):** `scripts/patch-always-retry.mjs` wraps the client retry decision with a forced-retry branch. Upstream noise (`loop detected`, `request looped back`, `Upstream request failed`, unknown 4xx business codes, protocol errors) keeps retrying **up to 10 times** with **5 / 10 / 15 / ... / 50 second** waits, always on the same provider, model and account. Main and subagents share the request path, so both benefit. A byte-exact backup is kept for `revert`.
+- **Child-task path:** recognizes failures surfaced by Agent / Task / SendMessage hooks, waits **5 / 10 / 15 / ... / 50 seconds by default, for up to ten retries excluding the initial call**, then injects context asking the parent model to continue the same task. **The plugin waits and emits an instruction; it does not natively resubmit the tool call.**
 
-Installing this plugin does not write to `zcode.cjs` or `app.asar`, install a proxy, or modify endpoints, network settings or native tool inputs. A `turn.failed` that bypasses hooks may still require a manual “continue”.
+Installing the plugin itself writes nothing to `zcode.cjs` / `app.asar`. The optional request-layer patch does: it only wraps the retry decision and the backoff computation, keeps a hash-verified backup, and never installs a proxy, changes endpoints or tool inputs. Apply it with `node scripts/patch-always-retry.mjs apply` and restart ZCode; `revert` restores the original bytes. A `turn.failed` that bypasses hooks may still require a manual “continue”.
 
 ## Contents
 
@@ -35,7 +36,7 @@ Installing this plugin does not write to `zcode.cjs` or `app.asar`, install a pr
 - [State, privacy and concurrency](#state-privacy-and-concurrency)
 - [Troubleshooting](#troubleshooting)
 - [Development and verification](#development-and-verification)
-- [Historical patches and native goal mode](#historical-patches-and-native-goal-mode)
+- [Request-layer patch and historical scripts](#request-layer-patch-and-historical-scripts)
 
 ## Features and limits
 
@@ -92,7 +93,7 @@ You can also ask ZCode directly:
 
 ```text
 Please install this plugin-only package: https://github.com/cv-superding/zcode-auto-resume
-Install the plugin only; do not run any client patch apply scripts.
+Install the plugin, then run `node scripts/patch-always-retry.mjs apply` and restart ZCode.
 ```
 
 To update, refresh the marketplace and update/reinstall using the supported client flow. **Source changes, cache changes, a running process loading the plugin, and successful recovery from a real failure are separate verification levels.** “Running” in `status` or green hook timing shows the control/hook path ran; it does not prove the model resubmitted work.
@@ -134,7 +135,7 @@ Storage errors are reported explicitly: a direct command remains intercepted rat
 
 ## Child-agent retry protocol
 
-### Five retries, not counting the initial call
+### Ten retries, not counting the initial call
 
 | Retry number | Default wait | Cumulative wait (request time excluded) |
 | --- | --- | --- |
@@ -142,9 +143,9 @@ Storage errors are reported explicitly: a direct command remains intercepted rat
 | 2 | 10 seconds | 15 seconds |
 | 3 | 15 seconds | 30 seconds |
 | 4 | 20 seconds | 50 seconds |
-| 5 | 25 seconds | 75 seconds |
+| 5 | 25 seconds | 75 seconds |\n| 6 | 30 seconds | 105 seconds |\n| 7 | 35 seconds | 140 seconds |\n| 8 | 40 seconds | 180 seconds |\n| 9 | 45 seconds | 225 seconds |\n| 10 | 50 seconds | 275 seconds |
 
-Success ends the chain early; retries are not forced to run all five times. After exhaustion no further retry instructions are emitted. The counter is the plugin’s scheduled retry budget; it does not prove the parent actually invoked the tool that many times.
+Success ends the chain early; retries are not forced to run all ten times. After exhaustion no further retry instructions are emitted. The counter is the plugin’s scheduled retry budget; it does not prove the parent actually invoked the tool that many times.
 
 ### Five supported hook events
 
@@ -177,13 +178,13 @@ Example (standard JSON, no comments):
   "enabled": true,
   "childRetryEnabled": true,
   "childRetryDelaySec": 5,
-  "childRetryMaxAttempts": 5,
+  "childRetryMaxAttempts": 10,
   "childRetryMaxAgeSec": 0,
-  "maxRetries": 8,
+  "maxRetries": 10,
   "cooldownBaseSec": 10,
   "cooldownFactor": 2,
   "cooldownMaxSec": 60,
-  "loopGuardRepeats": 3,
+  "loopGuardRepeats": 10,
   "truncationGuard": true,
   "emptyResponseRetry": true,
   "scanTranscript": true,
@@ -196,11 +197,11 @@ Example (standard JSON, no comments):
 | `enabled` | `true` | Config-level global switch; runtime state can additionally disable/pause |
 | `childRetryEnabled` | `true` | Child protocol switch, independent from Stop |
 | `childRetryDelaySec` | `5` | Base seconds; retry n waits n times the base. Normalized to 0.1–60; zero uses the default |
-| `childRetryMaxAttempts` | `5` | Maximum 0–5 retries; zero disables retries; initial call excluded |
+| `childRetryMaxAttempts` | `10` | Maximum 0–10 retries; zero disables retries; initial call excluded |
 | `childRetryMaxAgeSec` | `0` | Zero disables chain-age expiry; positive values limit the whole failure chain and may end it early |
-| `maxRetries` | `8` | Stop plugin attempt count, not a guarantee about native client turns |
+| `maxRetries` | `10` | Stop plugin attempt count, not a guarantee about native client turns |
 | `cooldownBaseSec` / `cooldownFactor` / `cooldownMaxSec` | `10 / 2 / 60` | Stop adaptive backoff, independent from child linear backoff |
-| `loopGuardRepeats` | `3` | Repeated-identical-error guard for Stop |
+| `loopGuardRepeats` | Defaults to `maxRetries` (`10`) when omitted | Repeated-identical-error guard for Stop; an explicit lower value stops repeated errors earlier |
 | `truncationGuard` / `emptyResponseRetry` | `true` | Stop truncation and empty-response recovery |
 | `debug` | `false` | Dumps non-tool raw input; may contain private content, so defaults off |
 
@@ -209,6 +210,7 @@ Stop also supports continuation templates, error regexes and false-positive thre
 ## State, privacy and concurrency
 
 - `state.json`: global switch, pause, custom message, Stop counters and shared cancellation generation.
+- `stop-pending/`: one short-lived Stop lease per session, claimed by PID and random token to deduplicate and validate retries after waiting; new user input, off/pause/reset invalidates leases, and dead-owner leases can be reclaimed.
 - `child/`: separate child registry, hashed associations, call generations, budgets and pending-instruction tickets; no raw prompts, tool inputs or errors.
 - `auto-continue.log`: hook diagnostics. **The legacy Stop path may log an error excerpt, and custom commands may appear in logs.** Do not publish the entire plugin-data directory.
 - `last-input.json`: dumps non-tool event input only when debug is enabled; may include user prompts. Child tool events are excluded.
@@ -245,13 +247,15 @@ node --check lib/child-hook.mjs
 git diff --check
 ```
 
-Tests cover the pure reducer, five-attempt linear budgeting, accepted/completion distinction, real Node hook subprocess output, concurrent deduplication, cancellation during waits, session isolation, stale events, distinct-agent identity, malformed-storage fail-closed behavior, control failures and exclusion of tool payloads from persistence. Tests use temporary directories and short waits; they do not modify the actual client.
+Tests cover the pure reducer, ten-attempt linear budgeting, accepted/completion distinction, real Node hook subprocess output, concurrent deduplication, cancellation during waits, session isolation, stale events, distinct-agent identity, malformed-storage fail-closed behavior, control failures and exclusion of tool payloads from persistence. Tests use temporary directories and short waits; they do not modify the actual client.
 
 **Verification levels:** unit/subprocess tests passing ≠ the current process loaded the plugin ≠ a real provider/background failure has recovered. End-to-end automatic resubmission after a real model failure has not been performed; test success is not a recovery guarantee.
 
-## Historical patches and native goal mode
+## Request-layer patch and historical scripts
 
-The repository retains the older [Start Plan patcher](scripts/patch-retry-table.mjs) and [icon patcher](scripts/patch-icon-src.mjs). They are separate tools that require explicit execution, not part of pure-plugin installation. This plugin-only release does not include the experimental terminal fresh-continuation changes that may exist in the local worktree. Evaluate functionality using this README's pure-plugin scope; do not assume unrelated local patch scripts are part of this release.
+The core of this release is [patch-always-retry.mjs](scripts/patch-always-retry.mjs): it wraps the native retry decision with a forced-retry branch and replaces exponential backoff with linear 5/10/15/.../50 seconds, keeping the native `maxAttempts` ceiling (11 attempts = initial + 10 retries). It refuses to run on any version other than 0.18.4 or when anchors are ambiguous, compiles the whole bundle before writing, and stores a hash-verified backup for `revert`.
+
+Other patchers remain separate, explicitly executed tools: `patch-cron-terminal-retry.mjs` (restart a failed scheduled automation run with a new run ID, at most 10 times, only when the run is proven tool-free), `patch-retry-table.mjs` (31-step Start Plan table for 0.16.x/0.17.x), and the admission-retry patchers for 0.18.x. Each ships `status | apply | revert` with its own manifest and backup. A client upgrade overwrites these files: re-run `status` and `apply` after upgrading.
 
 The retained historical retry script covers Start Plan retry-table changes for 0.16.x/0.17.x and a narrow upstream classifier case for exact 0.18.0; its 31 delays total 1548 seconds (~25.8 minutes) and apply only to a provider-specific admission-busy path, not all model failures. A pure-plugin install does not require any `apply` command.
 

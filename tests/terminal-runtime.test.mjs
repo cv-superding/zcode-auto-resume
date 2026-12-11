@@ -93,30 +93,30 @@ test('embedded runtime: failure cleans up, waits 5s, starts one fresh native tur
   assert.equal(h.runtime.held.size,0);
 }));
 
-test('embedded runtime keeps 5-attempt budget across failed automatic turns', () => isolated(async h => {
+test('embedded runtime keeps 10-attempt budget across failed automatic turns', () => isolated(async h => {
   h.runtime.failures=99;
   await h.fail();
-  for (const [index, delay] of [5000,10000,15000,20000,25000].entries()) {
+  for (const [index, delay] of [5000,10000,15000,20000,25000,30000,35000,40000,45000,50000].entries()) {
     await h.advance(delay-1);assert.equal(h.runtime.calls.length,index+1);
     await h.advance(1);assert.equal(h.runtime.calls.length,index+2);
   }
   await h.advance(60000);
-  assert.equal(h.runtime.calls.length,6);
-  assert.equal(h.state().attempts,5);
+  assert.equal(h.runtime.calls.length,11);
+  assert.equal(h.state().attempts,10);
   assert.equal(h.state().event,'exhausted');
   assert.equal(h.runtime.held.size,0);
 }));
 
-for (const error of [new Error('unknown'), {statusCode:401,retryable:false}, {code:'MODEL_NOT_FOUND'}, {code:'insufficient_quota'}]) {
-  test('embedded runtime gives an unclassified or provider-rejected failure five increasing waits '+String(error.code??error.statusCode??error.message), () => isolated(async h => {
+for (const error of [new Error('Upstream request failed'), new Error('unknown'), {statusCode:401,retryable:false}, {code:'MODEL_NOT_FOUND'}, {code:'insufficient_quota'}]) {
+  test('embedded runtime gives an unclassified or provider-rejected failure ten increasing waits '+String(error.code??error.statusCode??error.message), () => isolated(async h => {
     h.runtime.error=error;h.runtime.failures=99;
     await h.fail();
-    for (const [index,delay] of [5000,10000,15000,20000,25000].entries()) {
+    for (const [index,delay] of [5000,10000,15000,20000,25000,30000,35000,40000,45000,50000].entries()) {
       await h.advance(delay-1);assert.equal(h.runtime.calls.length,index+1);
       await h.advance(1);assert.equal(h.runtime.calls.length,index+2);
     }
     await h.advance(60000);
-    assert.equal(h.runtime.calls.length,6);assert.equal(h.state().attempts,5);
+    assert.equal(h.runtime.calls.length,11);assert.equal(h.state().attempts,10);
     assert.equal(h.state().event,'exhausted');assert.equal(h.runtime.held.size,0);
   }));
 }

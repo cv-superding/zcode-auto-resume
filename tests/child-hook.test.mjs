@@ -78,19 +78,19 @@ function processEvent(dir, event) {
   });
 }
 
-test('missing files use defaults and policy is honest about five non-native retries', async (t) => {
+test('missing files use defaults and policy is honest about ten non-native retries', async (t) => {
   const f = await fixture(t);
   await fs.unlink(path.join(f.dir, 'config.json'));
   const policy = await childPolicyContext(f.dir);
-  assert.match(policy, /5\/10\/15\/20\/25秒/);
-  assert.match(policy, /最多5次.*不含初次/);
+  assert.match(policy, /5\/10\/15\/20\/25\/30\/35\/40\/45\/50秒/);
+  assert.match(policy, /最多10次.*不含初次/);
   assert.match(policy, /提示协议.*原生/);
   assert.match(await describeChildStatus(f.dir), /可见链数[：:]0/);
 });
 
-test('five failures wait n times the base; exhaustion never produces another retry instruction', async (t) => {
+test('ten failures wait n times the base; exhaustion never produces another retry instruction', async (t) => {
   const f = await fixture(t);
-  for (let n = 1; n <= 5; n += 1) {
+  for (let n = 1; n <= 10; n += 1) {
     const start = Date.now();
     const text = await handleChildTool(failure(`budget-${n}`), f.dir);
     assert.match(text, new RegExp(`第${n}次重试`));
@@ -103,7 +103,7 @@ test('five failures wait n times the base; exhaustion never produces another ret
   const text = await handleChildTool(failure('budget-exhausted'), f.dir);
   assert.match(text, /耗尽|上限/);
   assert.doesNotMatch(text, /请父代理.*执行第/);
-  assert.match(await describeChildStatus(f.dir), /attempts=5/);
+  assert.match(await describeChildStatus(f.dir), /attempts=10/);
 });
 
 for (const status of ['accepted', 'queued', 'running', 'started']) {
@@ -529,9 +529,9 @@ test('partial atomic commits leave a fail-closed transaction marker and release 
   assert.doesNotMatch(await describeChildStatus(f.dir), /PRIVATE_ERROR/);
 });
 
-test('a base above sixty seconds clamps to a five-minute fifth delay without performing a long wait', async (t) => {
+test('a base above sixty seconds clamps every delay to sixty seconds without performing a long wait', async (t) => {
   const f = await fixture(t, { childRetryDelaySec: 900 });
-  assert.match(await childPolicyContext(f.dir), /60\/120\/180\/240\/300秒/);
+  assert.match(await childPolicyContext(f.dir), /60\/120\/180\/240\/300\/360\/420\/480\/540\/600秒/);
 });
 
 test('held cross-process lock has a bounded wait and fails closed; exceptions release owned locks', async (t) => {

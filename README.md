@@ -4,7 +4,7 @@
 
 <h2 align="center">zcode-auto-resume</h2>
 
-<p align="center"><em>纯 ZCode 插件：Stop 内容恢复 + 子智能体可见失败的有界重试协议，不修改客户端。</em></p>
+<p align="center"><em>上游抖动不再直接停机：客户端请求级重试（最多 10 次）+ Stop / 子智能体双兜底，可精确回退。</em></p>
 
 <p align="center"><a href="README.md">中文</a> · <a href="README.en.md">English</a></p>
 
@@ -18,12 +18,13 @@
 
 针对「系统繁忙」「限流」「请求超时」等中断，本插件在 **ZCode 实际执行支持的钩子**时尝试恢复工作，并为子智能体可见失败增加独立重试预算。
 
-**先看两个区别：**
+**先看三层区别：**
 
-- **Stop 路径**：识别回合结束时收到的临时错误文本、截断或空回复，退避后请求一次继续。
-- **子任务路径**：识别 Agent / Task / SendMessage 暴露给工具钩子的失败，默认实际等待 **5 / 10 / 15 / 20 / 25 秒，最多 5 次重试，不含初次调用**，随后注入上下文，请父模型继续同一子任务。**插件完成等待、发出提示，不等于已执行原生重发。**
+- **请求层（最关键）**：`scripts/patch-always-retry.mjs` 在客户端模型请求重试点加一条「强制再试」分支。上游抖动（`loop detected`、`request looped back`、`Upstream request failed`、未知 4xx 业务码、协议异常等）即使被判成不可重试，也会继续重试 **最多 10 次**，等待 **5 / 10 / 15 / … / 50 秒**，始终沿用同一 provider、模型和账号。主代理和子代理走同一条请求路径，因此两层都受益。补丁前后镜像备份，`revert` 可逐字节还原。
+- **Stop 路径**：识别回合结束时收到的临时错误文本、截断或空回复，退避后请求一次继续（默认上限 10 次）。
+- **子任务路径**：识别 Agent / Task / SendMessage 暴露给工具钩子的失败，默认实际等待 **5 / 10 / 15 / … / 50 秒，最多 10 次重试，不含初次调用**，随后注入上下文，请父模型继续同一子任务。**插件完成等待、发出提示，不等于已执行原生重发。**
 
-安装本插件不会写入 `zcode.cjs` / `app.asar`，不安装代理，不修改端点、网络设置或原生工具参数。未暴露给钩子的 `turn.failed` 仍可能需要手动「继续」。
+请求层补丁需要显式执行 `apply`，插件安装本身只注册钩子；只装插件、不打补丁时，行为退化为下面的钩子兜底。
 
 ## 目录
 
@@ -35,7 +36,7 @@
 - [状态、隐私与并发](#状态隐私与并发)
 - [排错](#排错)
 - [开发与验证](#开发与验证)
-- [历史补丁与原生目标模式](#历史补丁与原生目标模式)
+- [请求层补丁与历史脚本](#请求层补丁与历史脚本)
 
 ## 功能与边界
 
@@ -91,11 +92,27 @@
 也可以直接给 ZCode 发送：
 
 ```text
-帮我安装这个纯插件：https://github.com/cv-superding/zcode-auto-resume
-只安装插件，不执行 scripts/ 中的客户端补丁 apply 命令。
+帮我安装这个插件：https://github.com/cv-superding/zcode-auto-resume
+装完再执行 node scripts/patch-always-retry.mjs apply，让上游抖动在请求层就重试 10 次。
 ```
 
+### 请求层补丁（推荐，可回退）
+
+```bash
+node scripts/patch-always-retry.mjs status   # 只读检查
+node scripts/patch-always-retry.mjs apply    # 备份 + 打补丁 + 语法校验
+node scripts/patch-always-retry.mjs revert   # 用备份精确还原
+```
+
+- 只支持已核对的 ZCode **0.18.4** `resources/glm/zcode.cjs`；版本不符或锚点不唯一会拒绝修改。
+- 路径取自 `scripts/.local-paths.json` 的 `zcodeCjs`，可用 `ZCODE_CJS_PATH` 覆盖。
+- 打补丁前用 `vm.Script` 整包编译校验，失败不落盘；备份与 manifest 记录了原始/补丁哈希。
+- **完全退出 ZCode（含托盘）后重新打开才生效**；正在运行的会话不受影响，补丁不会重放已执行的工具。
+- 明确不重试：用户取消/中止、上下文超限、鉴权失败、余额/配额/计费、模型不存在。这些重试也不会成功。
+
 更新时先刷新 marketplace 并按客户端支持的方式更新或重新安装。**源码更新、插件缓存更新、运行进程重新加载、真实失败恢复是不同层级的验证。** `status` 显示运行中或出现绿色钩子耗时，只证明控制/钩子路径执行，不证明模型已经重发。
+
+客户端升级会覆盖 `zcode.cjs`，补丁随之失效；升级后重新执行 `status`，显示 `original` 就再 `apply` 一次。
 
 本地复制必须保留 `.zcode-plugin/`、`commands/`、`hooks/` 和 `lib/child-retry.mjs`、`lib/child-hook.mjs` 的相对位置。仅复制一个 hook 文件会因缺少模块而失效。不要覆盖插件数据目录中的配置与状态。
 
@@ -134,7 +151,7 @@ node hooks/auto-continue.mjs child-reset
 
 ## 子智能体重试机制
 
-### 五次重试，不包含初次调用
+### 十次重试，不包含初次调用
 
 | 第几次重试 | 默认等待 | 累计等待（不含请求耗时） |
 | --- | --- | --- |
@@ -143,8 +160,13 @@ node hooks/auto-continue.mjs child-reset
 | 3 | 15 秒 | 30 秒 |
 | 4 | 20 秒 | 50 秒 |
 | 5 | 25 秒 | 75 秒 |
+| 6 | 30 秒 | 105 秒 |
+| 7 | 35 秒 | 140 秒 |
+| 8 | 40 秒 | 180 秒 |
+| 9 | 45 秒 | 225 秒 |
+| 10 | 50 秒 | 275 秒 |
 
-成功会提前结束，不会强制重试满五次；耗尽后停止提示。计数表示插件为重试排程所消耗的预算，不证明父模型已执行对应次数的工具调用。
+成功会提前结束，不会强制重试满十次；耗尽后停止提示。计数表示插件为重试排程所消耗的预算，不证明父模型已执行对应次数的工具调用。
 
 ### 五个支持的事件
 
@@ -162,7 +184,7 @@ node hooks/auto-continue.mjs child-reset
 
 共享控制代、父会话代和重置代用于撤销旧等待；已登记旧调用的迟到失败不会直接变成新代重试。去重、已完成调用与调用代际记忆均有 **最新 64 个 ID 的保留窗口**，并非无限历史记忆。新用户输入只影响对应父会话；全局关闭、暂停和重置影响全部 child 等待。
 
-实际等待不持有文件锁，按短周期重新核对配置、控制和票据，发提示前再次检查取消与链龄。工具钩子时限配置为 330 秒，以容纳允许的最大基础步长下第五次 300 秒等待。插件未收到的停止/关闭信号不在可观测范围内。
+实际等待不持有文件锁，按短周期重新核对配置、控制和票据，发提示前再次检查取消与链龄。工具钩子时限配置为 660 秒，以容纳允许的最大基础步长下第十次 600 秒等待。插件未收到的停止/关闭信号不在可观测范围内。
 
 后台 FAILED 只有在父模型实际收到并能关联同一链时才可按协议处理；这部分由模型执行，不具备可见工具事件同等的插件确定性计时与持久化保证。
 
@@ -177,13 +199,13 @@ ZCode 为插件进程设置 `$ZCODE_PLUGIN_DATA`。直接 CLI 未设置该变量
   "enabled": true,
   "childRetryEnabled": true,
   "childRetryDelaySec": 5,
-  "childRetryMaxAttempts": 5,
+  "childRetryMaxAttempts": 10,
   "childRetryMaxAgeSec": 0,
-  "maxRetries": 8,
+  "maxRetries": 10,
   "cooldownBaseSec": 10,
   "cooldownFactor": 2,
   "cooldownMaxSec": 60,
-  "loopGuardRepeats": 3,
+  "loopGuardRepeats": 10,
   "truncationGuard": true,
   "emptyResponseRetry": true,
   "scanTranscript": true,
@@ -196,11 +218,11 @@ ZCode 为插件进程设置 `$ZCODE_PLUGIN_DATA`。直接 CLI 未设置该变量
 | `enabled` | `true` | 配置级总开关；运行时状态可进一步关闭/暂停 |
 | `childRetryEnabled` | `true` | child 协议开关，独立于 Stop |
 | `childRetryDelaySec` | `5` | 基础秒数，第 n 次等待 n 倍；归一化范围 0.1–60，0 使用默认 |
-| `childRetryMaxAttempts` | `5` | 最多 0–5 次重试；0 不重试，不含初次调用 |
+| `childRetryMaxAttempts` | `10` | 最多 0–10 次重试；0 不重试，不含初次调用 |
 | `childRetryMaxAgeSec` | `0` | 0 不按链龄过期；正值限制整条失败链，可能提前耗尽 |
-| `maxRetries` | `8` | Stop 插件计数上限，不覆盖客户端原生上限 |
+| `maxRetries` | `10` | Stop 插件计数上限，不覆盖客户端原生上限 |
 | `cooldownBaseSec` / `cooldownFactor` / `cooldownMaxSec` | `10 / 2 / 60` | Stop 自适应退避，和 child 线性退避无关 |
-| `loopGuardRepeats` | `3` | Stop 相同错误重复守卫 |
+| `loopGuardRepeats` | 未设置时等于 `maxRetries`（默认 `10`） | Stop 相同错误重复守卫；显式设置较小值可提前停止相同错误 |
 | `truncationGuard` / `emptyResponseRetry` | `true` | Stop 截断、空回复恢复 |
 | `debug` | `false` | 非工具事件原始输入转储；可能含私有内容，默认关闭 |
 
@@ -209,6 +231,7 @@ Stop 还支持恢复模板、错误正则及误报阈值，详见 [hook 默认�
 ## 状态、隐私与并发
 
 - `state.json`：全局开关、暂停、自定义消息、Stop 会话计数和共享取消信号。
+- `stop-pending/`：每会话一个短期 Stop lease，以 PID 和随机令牌去重并验证等待后续跑；人工新输入、off/pause/reset 会撤销 lease，死亡进程的过期 lease 可清理。
 - `child/`：独立 child 注册、哈希关联、调用代际、预算与待发提示票据；不保存原始 prompt、toolInput 或 error。
 - `auto-continue.log`：hook 诊断日志；**旧 Stop 路径可能记录错误文本片段，自定义命令也可能出现在日志中**，不应公开整个数据目录。
 - `last-input.json`：仅 debug 开启时转储非工具事件，可能包含用户输入；child 工具事件不转储。
@@ -245,15 +268,26 @@ node --check lib/child-hook.mjs
 git diff --check
 ```
 
-测试覆盖纯 reducer、5 次线性预算、接受/完成区分、实际 Node hook 输出格式、并发去重、等待取消、会话隔离、迟到事件、不同代理不合链、损坏存储 fail closed、控制失败与工具正文不落盘。测试使用临时目录和缩短的等待，不修改实际客户端。
+测试覆盖纯 reducer、10 次线性预算、接受/完成区分、实际 Node hook 输出格式、并发去重、等待取消、会话隔离、迟到事件、不同代理不合链、损坏存储 fail closed、控制失败与工具正文不落盘。测试使用临时目录和缩短的等待，不修改实际客户端。
 
 **验证层级**：单元/子进程测试通过 ≠ 插件已被当前进程加载 ≠ 真实 provider 或后台任务故障已经恢复。真实模型故障的端到端自动重发验证未执行，不应把测试通过写成恢复保证。
 
-## 历史补丁与原生目标模式
+## 请求层补丁与历史脚本
 
-仓库保留旧 [Start Plan 补丁脚本](scripts/patch-retry-table.mjs) 与[图标补丁脚本](scripts/patch-icon-src.mjs)。它们是需要显式执行的独立工具，不是纯插件安装步骤。本次纯插件发布不包含工作区中尚未发布的实验性 terminal 新回合补丁。请仅按本 README 的纯插件说明评估功能；不要把工作区其它补丁脚本当成本次发布的一部分。
+本次版本的核心是请求层补丁 [patch-always-retry.mjs](scripts/patch-always-retry.mjs)：它把原生重试判定包一层「强制再试」，并把退避改成线性 5/10/15/…/50 秒，尝试上限沿用原生 `maxAttempts`（默认 11 = 首次 + 10 次重试）。插件缓存装好后再执行 `apply`，重启客户端生效；`revert` 用哈希校验过的备份精确还原。
 
-已发布历史重试脚本覆盖 0.16.x/0.17.x Start Plan 重试表和精确 0.18.0 的限定上游错误分类；31 档等待累计 1548 秒（约 25.8 分钟），只适用于特定 admission-busy 路径，不适用于全部模型失败。纯插件安装不需要执行任何 `apply`。
+`status` / `apply` / `revert` 都会先做版本与锚点校验：只对 **0.18.4**、且锚点唯一的 bundle 动手；任何不一致（版本变了、已被别的补丁改过、marker 残缺）都直接拒绝，不写盘。
+
+仓库另外保留若干独立补丁脚本，都需要显式执行，不属于插件安装步骤：
+
+| 脚本 | 作用 | 适用 |
+| --- | --- | --- |
+| `patch-always-retry.mjs` | 模型请求失败强制重试，线性 5–50 秒，最多 10 次 | 0.18.4 |
+| `patch-cron-terminal-retry.mjs` | 定时自动化 run 终态失败时，在同一 task 下新建 run 续跑，最多 10 次；仅在证明确实没执行过工具时重试 | 4.2.0 desktop + 0.18.4 |
+| `patch-retry-table.mjs` | Start Plan 重试表扩到 31 档等待（累计约 25.8 分钟） | 0.16.x / 0.17.x |
+| `patch-pending-admission-retry.mjs` / `patch-start-plan-admission-retry.mjs` | admission 拥塞重试 | 0.18.x |
+
+每个脚本都自带 `status | apply | revert`，并保留 `<file>.<patch>.json` manifest 与 `<file>.<patch>-<version>-<hash>.bak` 备份。客户端升级会覆盖这些文件，升级后重新 `status` 并按需 `apply`。
 
 原生 `/goal` 推进未完成目标，Stop 处理可到达的结束内容，child 协议处理可见子任务失败；它们都不是任意终态故障的外部 watchdog。目标 active 不等于自动定时重试保证。
 

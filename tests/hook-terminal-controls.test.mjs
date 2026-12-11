@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,11 +26,35 @@ function fixture(t, overrides = {}) {
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
+  const start = (input, args = []) => {
+    const child = spawn(process.execPath, [hook, ...args], {
+      cwd: dir, env: { ...process.env, ZCODE_PLUGIN_DATA: dir }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.stdin.end(JSON.stringify(input || {}));
+    const done = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { child.kill(); reject(new Error('hook child timeout')); }, 10000);
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0) reject(new Error(stderr || `hook child exited ${code}`));
+        else resolve({ stdout: stdout.trim(), stderr });
+      });
+    });
+    return { child, done };
+  };
   const prompt = (text, extra = {}) => run({
     hookEventName: 'UserPromptSubmit', sessionId: 'foreground-session', prompt: text, ...extra,
   });
+  const leaseFiles = () => {
+    try { return fs.readdirSync(path.join(dir, 'stop-pending')).filter(name => name.endsWith('.json') && !name.endsWith('.epoch.json')); }
+    catch { return []; }
+  };
   return {
-    dir, write, run, prompt,
+    dir, write, run, start, prompt, leaseFiles,
     command: (text) => JSON.parse(prompt(`/auto-continue ${text}`)).reason,
     state: () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')),
     stop: () => run({
@@ -88,15 +112,70 @@ for (const message of [
   });
 }
 
-test('status exposes five escalating terminal waits without age expiry, separately from Stop counts', (t) => {
+test('same-session concurrent Stop hooks use one pending retry lease', async (t) => {
+  const f = fixture(t, { cooldownBaseSec: 1, cooldownFactor: 1, cooldownMaxSec: 1, maxRetries: 3 });
+  const input = { hookEventName: 'Stop', sessionId: 'foreground-session', responseText: 'Service unavailable' };
+  const first = f.start(input);
+  const deadline = Date.now() + 3000;
+  while (f.leaseFiles().length === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(f.leaseFiles().length, 1, 'first Stop should hold a lease during cooldown');
+  assert.equal(f.run(input), '', 'second Stop must be deduplicated while the lease is live');
+  const firstResult = await first.done;
+  assert.equal(JSON.parse(firstResult.stdout).decision, 'block');
+  assert.equal(f.state().sessions['foreground-session'].count, 1);
+  assert.equal(f.leaseFiles().length, 0, 'completed retry releases its lease');
+});
+
+for (const cancel of [
+  ['new user input', f => f.prompt('Do something else.')],
+  ['/auto-continue off', f => f.prompt('/auto-continue off')],
+  ['/auto-continue pause', f => f.prompt('/auto-continue pause 2m')],
+  ['/auto-continue reset', f => f.prompt('/auto-continue reset')],
+]) {
+  test(`pending Stop retry is invalidated by ${cancel[0]}`, async (t) => {
+    const f = fixture(t, { cooldownBaseSec: 1, cooldownFactor: 1, cooldownMaxSec: 1, maxRetries: 3 });
+    const first = f.start({ hookEventName: 'Stop', sessionId: 'foreground-session', responseText: 'Service unavailable' });
+    const deadline = Date.now() + 3000;
+    while (f.leaseFiles().length === 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(f.leaseFiles().length, 1, 'Stop should hold a lease before cancellation');
+    cancel[1](f);
+    const firstResult = await first.done;
+    assert.equal(firstResult.stdout, '', 'invalidated Stop must not emit a continuation');
+    assert.equal(f.leaseFiles().length, 0, 'cancellation removes the lease');
+  });
+}
+
+test('default identical-error guard does not undercut the configured retry budget', (t) => {
+  const f = fixture(t, { cooldownBaseSec: 0, cooldownMaxSec: 0, maxRetries: 4, loopGuardRepeats: undefined });
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const output = f.run({ hookEventName: 'Stop', sessionId: 'foreground-session', responseText: 'Service unavailable' });
+    assert.notEqual(output, '', `identical error attempt ${attempt} should continue within maxRetries`);
+    assert.equal(JSON.parse(output).decision, 'block');
+  }
+  assert.equal(f.state().sessions['foreground-session'].count, 4);
+});
+
+test('explicit identical-error guard can still be stricter than maxRetries', (t) => {
+  const f = fixture(t, { cooldownBaseSec: 0, cooldownMaxSec: 0, maxRetries: 6, loopGuardRepeats: 2 });
+  assert.notEqual(f.stop(), '');
+  assert.notEqual(f.stop(), '');
+  assert.equal(f.stop(), '');
+  assert.equal(f.state().sessions['foreground-session'].count, 2);
+});
+
+test('status exposes ten escalating terminal waits without age expiry, separately from Stop counts', (t) => {
   const f = fixture(t);
   assert.equal(JSON.parse(f.stop()).decision, 'block');
   const status = f.command('status');
   for (const setting of [
     'terminalRetryEnabled=true', 'terminalRetryDelaySec=5',
-    'terminalRetryMaxAttempts=5', 'terminalRetryMaxAgeSec=0',
+    'terminalRetryMaxAttempts=10', 'terminalRetryMaxAgeSec=0',
   ]) assert.ok(status.includes(setting), setting);
-  assert.match(status, /Terminal retry 策略: 最多 5 次 \/ 等待 5\/10\/15\/20\/25s \/ 链龄不限（0） \/ 成功即结束/);
+  assert.match(status, /Terminal retry 策略: 最多 10 次 \/ 等待 5\/10\/15\/20\/25\/30\/35\/40\/45\/50s \/ 链龄不限（0） \/ 成功即结束/);
   assert.match(status, /仍受取消与安全守卫限制/);
   assert.match(status, /Stop.*1/);
   assert.match(status, /Terminal retry.*0 条/);

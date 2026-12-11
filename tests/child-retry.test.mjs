@@ -6,7 +6,7 @@ const NOW = 10_000;
 const DEFAULTS = Object.freeze({
   enabled: true,
   baseMs: 5_000,
-  maxAttempts: 5,
+  maxAttempts: 10,
   maxAgeMs: Infinity,
   resetToken: 0,
 });
@@ -19,7 +19,7 @@ function failure(previous = null, eventId = 'failed-1', settings = DEFAULTS, now
   return reduceChildEvent(previous, childEvent('failed', eventId), settings, now);
 }
 
-test('settings default to five retries with a five-second base and no age limit', () => {
+test('settings default to ten retries with a five-second base and no age limit', () => {
   assert.deepEqual(childSettings({}, {}, NOW), DEFAULTS);
   assert.deepEqual(childSettings(), DEFAULTS);
 });
@@ -53,10 +53,10 @@ test('delay settings clamp to 0.1 through 60 seconds and zero falls back to five
   }
 });
 
-test('retry budgets clamp to integer counts from zero to five', () => {
+test('retry budgets clamp to integer counts from zero to ten', () => {
   for (const [value, want] of [
-    [0, 0], [-1, 0], [2.9, 2], ['3', 3], [5, 5], [99, 5],
-    [undefined, 5], [null, 5], ['invalid', 5], [Infinity, 5],
+    [0, 0], [-1, 0], [2.9, 2], ['3', 3], [5, 5], [10, 10], [99, 10],
+    [undefined, 10], [null, 10], ['invalid', 10], [Infinity, 10],
   ]) {
     assert.equal(childSettings({ childRetryMaxAttempts: value }, {}, NOW).maxAttempts, want);
   }
@@ -81,8 +81,8 @@ test('settings carry the terminal reset token without mutating caller inputs', (
 test('policy communicates a bounded, honest pure-plugin parent retry protocol', () => {
   const policy = buildChildPolicy(DEFAULTS);
   assert.match(policy, /\[zcode-auto-resume:child\]/);
-  assert.match(policy, /5\/10\/15\/20\/25秒/);
-  assert.match(policy, /最多5次重试/);
+  assert.match(policy, /5\/10\/15\/20\/25\/30\/35\/40\/45\/50秒/);
+  assert.match(policy, /最多10次重试/);
   assert.match(policy, /RETRIES/);
   assert.match(policy, /不含初次尝试/);
   for (const tool of ['Agent', 'Task', 'SendMessage']) assert.ok(policy.includes(tool));
@@ -109,7 +109,7 @@ test('policy reflects configured delays, budgets, disabled state, and opt-in age
   assert.match(buildChildPolicy({ ...DEFAULTS, maxAttempts: 0 }), /不发起重试/);
 });
 
-test('five visible failures schedule linear delays and later failures stay exhausted', () => {
+test('ten visible failures schedule linear delays and later failures stay exhausted', () => {
   let record = null;
   const events = [
     ['failed-1', 'scheduled', 5_000, 1],
@@ -117,8 +117,13 @@ test('five visible failures schedule linear delays and later failures stay exhau
     ['failed-3', 'scheduled', 15_000, 3],
     ['failed-4', 'scheduled', 20_000, 4],
     ['failed-5', 'scheduled', 25_000, 5],
-    ['failed-6', 'exhausted', 0, 5],
-    ['failed-7', 'exhausted', 0, 5],
+    ['failed-6', 'scheduled', 30_000, 6],
+    ['failed-7', 'scheduled', 35_000, 7],
+    ['failed-8', 'scheduled', 40_000, 8],
+    ['failed-9', 'scheduled', 45_000, 9],
+    ['failed-10', 'scheduled', 50_000, 10],
+    ['failed-11', 'exhausted', 0, 10],
+    ['failed-12', 'exhausted', 0, 10],
   ];
   for (const [eventId, kind, delayMs, attempts] of events) {
     const result = failure(record, eventId);
@@ -178,9 +183,9 @@ test('initial acceptance starts no failure budget and a later background failure
 
 test('acceptance cannot resurrect an exhausted chain', () => {
   let record = null;
-  for (const id of ['a', 'b', 'c', 'd', 'e']) record = failure(record, id).record;
+  for (const id of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']) record = failure(record, id).record;
   const accepted = reduceChildEvent(record, childEvent('accepted', 'late-launch'), DEFAULTS, NOW);
-  assert.equal(accepted.record.attempts, 5);
+  assert.equal(accepted.record.attempts, 10);
   assert.equal(failure(accepted.record, 'late-failure').kind, 'exhausted');
 });
 

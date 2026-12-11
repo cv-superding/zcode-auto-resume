@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZCode 有界恢复补丁：Start Plan 退避表 + 0.18.0 分类 + 0.18.3 terminal 续跑。
+ * ZCode 有界恢复补丁：Start Plan 退避表 + 0.18.0 分类 + 0.18.3/0.18.4 terminal 续跑。
  * 不修改流重放保护、工具执行、权限或取消逻辑；不是无限自动续跑。
  *
  * node scripts/patch-retry-table.mjs status | apply | revert [--json]
@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { terminalEdits } from './terminal-retry-patch.mjs';
+import { inspectAdmissionRetry, patchAdmissionRetry } from './patch-start-plan-admission-retry.mjs';
 
 const DELAYS = [1000, 2000, 5000, 10000, 15000, 30000, 45000, ...Array(24).fill(60000)];
 const LEGACY_DELAYS = [1000, 2000, 5000, 10000, 15000, 30000, 45000, 60000, 60000, 60000];
@@ -64,6 +65,9 @@ export function functionBodyEnd(text, openBrace) {
   let depth = 0;
   let quote = '';
   let escaped = false;
+  let previous = '';
+  let previousWord = '';
+  const regexPrefixWords = new Set(['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'yield', 'await', 'else', 'do']);
   for (let i = openBrace; i < text.length; i += 1) {
     const char = text[i];
     const next = text[i + 1];
@@ -73,7 +77,7 @@ export function functionBodyEnd(text, openBrace) {
       else if (char === quote) quote = '';
       continue;
     }
-    if (char === '"' || char === "'" || char === '`') { quote = char; continue; }
+    if (char === '"' || char === "'" || char === '`') { quote = char; previous = 'value'; previousWord = ''; continue; }
     if (char === '/' && next === '/') {
       const end = text.indexOf('\n', i + 2);
       i = end < 0 ? text.length : end;
@@ -85,6 +89,36 @@ export function functionBodyEnd(text, openBrace) {
       i = end + 1;
       continue;
     }
+    if (char === '/' && (/[([{=,:;!&|?+*%^~<>-]/.test(previous) || regexPrefixWords.has(previousWord))) {
+      let inClass = false;
+      let regexEscaped = false;
+      let end = i + 1;
+      for (; end < text.length; end += 1) {
+        const current = text[end];
+        if (regexEscaped) { regexEscaped = false; continue; }
+        if (current === '\\') { regexEscaped = true; continue; }
+        if (current === '[') inClass = true;
+        else if (current === ']') inClass = false;
+        else if (current === '/' && !inClass) break;
+        else if (current === '\n' && !inClass) break;
+      }
+      if (text[end] === '/') {
+        while (/[a-z]/i.test(text[end + 1] || '')) end += 1;
+        i = end;
+        previous = 'value';
+        previousWord = '';
+        continue;
+      }
+    }
+    if (/[A-Za-z0-9_$]/.test(char)) {
+      let end = i + 1;
+      while (/[A-Za-z0-9_$]/.test(text[end] || '')) end += 1;
+      previousWord = text.slice(i, end);
+      previous = 'value';
+      i = end - 1;
+      continue;
+    }
+    if (!/\s/.test(char)) { previous = char; previousWord = ''; }
     if (char === '{') depth += 1;
     else if (char === '}' && --depth === 0) return i + 1;
   }
@@ -134,15 +168,20 @@ function classifierEdits(text) {
 }
 
 export function inspectBundle(text, version) {
-  if (!/^0\.(16|17)\.\d+$/.test(version) && !['0.18.0', '0.18.3'].includes(version)) throw new Error(`不支持 ZCode ${version}；未做修改`);
+  if (!/^0\.(16|17)\.\d+$/.test(version) && !['0.18.0', '0.18.3', '0.18.4'].includes(version)) throw new Error(`不支持 ZCode ${version}；未做修改`);
   const tables = [];
-  for (const match of text.matchAll(/([A-Za-z_$][\w$]*)=\[((?:\d+(?:e\d+)?)(?:,\d+(?:e\d+)?)+)\]/gi)) {
-    const values = match[2].split(',').map(Number);
-    if (values[0] !== 1000 || values[1] !== 2000) continue;
-    const context = text.slice(Math.max(0, match.index - 400), match.index + match[0].length + 400);
-    if (!/new Set\(\["(?:builtin|account):(?:bigmodel|zai)-start-plan"/.test(context)) continue;
-    const state = same(values, DELAYS) ? 'patched' : same(values, [1000, 2000]) || same(values, LEGACY_DELAYS) ? 'original' : 'unsupported';
-    tables.push({ start: match.index, end: match.index + match[0].length, name: match[1], state });
+  if (version === '0.18.4') {
+    const admission = inspectAdmissionRetry(text);
+    tables.push({ start: admission.start, end: admission.end, name: admission.table, state: admission.state });
+  } else {
+    for (const match of text.matchAll(/([A-Za-z_$][\w$]*)=\[((?:\d+(?:e\d+)?)(?:,\d+(?:e\d+)?)+)\]/gi)) {
+      const values = match[2].split(',').map(Number);
+      if (values[0] !== 1000 || values[1] !== 2000) continue;
+      const context = text.slice(Math.max(0, match.index - 400), match.index + match[0].length + 400);
+      if (!/new Set\(\["(?:builtin|account):(?:bigmodel|zai)-start-plan"/.test(context)) continue;
+      const state = same(values, DELAYS) ? 'patched' : same(values, [1000, 2000]) || same(values, LEGACY_DELAYS) ? 'original' : 'unsupported';
+      tables.push({ start: match.index, end: match.index + match[0].length, name: match[1], state });
+    }
   }
   if (!tables.length || tables.length > 2 || tables.some((table) => table.state === 'unsupported')) throw new Error('Start Plan 重试表缺失、未知或匹配数量异常；未做修改');
   const upstream = version === '0.18.0' ? classifierEdits(text) : { state: 'not-applicable', edits: [] };
@@ -152,13 +191,24 @@ export function inspectBundle(text, version) {
 
 export function patchBundle(text, version) {
   const status = inspectBundle(text, version);
+  if (version === '0.18.4') {
+    const admission = patchAdmissionRetry(text);
+    let patched = admission.text;
+    const terminal = terminalEdits(patched, version, { registeredFunction, functionBodyEnd });
+    for (const edit of [...terminal.edits].sort((a, b) => b.start - a.start)) {
+      patched = patched.slice(0, edit.start) + edit.replacement + patched.slice(edit.end);
+    }
+    const finalStatus = inspectBundle(patched, version);
+    if (finalStatus.startPlan !== 'patched' || finalStatus.terminal.state !== 'patched') throw new Error('0.18.4 terminal retry 补丁结果校验失败；未做修改');
+    return { text: patched, status: finalStatus, changes: admission.changes + terminal.edits.length };
+  }
   const edits = status.tables.filter((table) => table.state !== 'patched').map((table) => ({
     start: table.start, end: table.end, replacement: `${table.name}=${JSON.stringify(DELAYS)}`,
   })).concat(status.upstream.edits, status.terminal.edits);
   let patched = text;
   for (const edit of edits.sort((a, b) => b.start - a.start)) patched = patched.slice(0, edit.start) + edit.replacement + patched.slice(edit.end);
   inspectBundle(patched, version);
-  return { text: patched, status, changes: edits.length };
+  return { text: patched, status: inspectBundle(patched, version), changes: edits.length };
 }
 
 function locate() {
@@ -246,7 +296,11 @@ function applyBundle(file, manifestPath) {
   atomicWrite(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   if (digest(fs.readFileSync(file)) !== hash) throw new Error('客户端文件在操作期间变化；未做修改');
   atomicWrite(file, result.text, fs.statSync(file).mode);
-  console.log(`已应用 ${result.changes} 处修改；Start Plan 31 档；upstream classifier: ${version === '0.18.0' ? 'patched' : 'not-applicable'}；terminal resume: ${version === '0.18.3' ? 'patched v2（等待 5/10/15/20/25 秒；各类故障最多 5 次）' : 'not-supported'}`);
+  const startPlanDescription = version === '0.18.4'
+    ? `Start Plan ${result.status.tables[0].name} 5 档（等待 5/10/15/20/25 秒）`
+    : 'Start Plan 31 档';
+  const terminalDescription = version === '0.18.3' ? 'patched v2' : version === '0.18.4' ? 'patched v1' : 'not-supported';
+  console.log(`已应用 ${result.changes} 处修改；${startPlanDescription}；upstream classifier: ${version === '0.18.0' ? 'patched' : 'not-applicable'}；terminal resume: ${terminalDescription}（各类可恢复故障最多 5 次）`);
   console.log('已保存独立版本备份。完全退出 ZCode（含托盘）后重新打开；不会重启或重提正在运行的任务。');
 }
 
@@ -260,12 +314,16 @@ function main() {
 
   const version = readVersion(file);
   const status = inspectBundle(fs.readFileSync(file, 'utf8'), version);
-  if (process.argv.includes('--json')) console.log(JSON.stringify({ version, startPlan: status.startPlan, tableCount: status.tables.length, upstream: status.upstream.state, terminalResume: status.terminal.state, terminalResumeRevision: status.terminal.state === 'patched' ? 2 : status.terminal.state === 'outdated' ? 1 : null }));
+  const terminalRevision = status.terminal.state === 'patched' ? (version === '0.18.4' ? 1 : 2)
+    : status.terminal.state === 'outdated' ? 1 : null;
+  if (process.argv.includes('--json')) console.log(JSON.stringify({ version, startPlan: status.startPlan, tableCount: status.tables.length, upstream: status.upstream.state, terminalResume: status.terminal.state, terminalResumeRevision: terminalRevision }));
   else {
     console.log(`ZCode ${version}: ${file}`);
-    console.log(`Start Plan: ${status.startPlan}（${status.tables.length} 处；31 档，总延迟 1548 秒，另加请求耗时）`);
+    console.log(version === '0.18.4'
+      ? `Start Plan: ${status.startPlan}（${status.tables[0].name}，5 档，等待 5/10/15/20/25 秒）`
+      : `Start Plan: ${status.startPlan}（${status.tables.length} 处；31 档，总延迟 1548 秒，另加请求耗时）`);
     console.log(`upstream classifier: ${status.upstream.state}（仅 0.18.0；保留原生流重放保护）`);
-    console.log(`terminal resume: ${status.terminal.state}（仅 0.18.3；v2 等待 5/10/15/20/25 秒，各类故障最多 5 次）`);
+    console.log(`terminal resume: ${status.terminal.state}（${version === '0.18.3' ? '0.18.3 v2' : version === '0.18.4' ? '0.18.4 v1' : '仅支持 0.18.3/0.18.4'} 等待 5/10/15/20/25 秒，各类故障最多 5 次）`);
   }
 }
 

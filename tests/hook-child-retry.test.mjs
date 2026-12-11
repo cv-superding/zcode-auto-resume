@@ -310,14 +310,14 @@ test('identical launch arguments do not let a different agent completion cancel 
   assert.match(context(f.run(failure('original-agent-next')), 'PostToolUseFailure'), /第\s*2\s*次/);
 });
 
-test('five surfaced retry instructions exhaust without a sixth and keep the exact linear waits', (t) => {
+test('ten surfaced retry instructions exhaust without an eleventh and keep the exact linear waits', (t) => {
   const f = fixture(t);
-  for (let attempt = 1; attempt <= 5; attempt += 1) {
+  for (let attempt = 1; attempt <= 10; attempt += 1) {
     const started = Date.now();
     const text = context(f.run(failure(`linear-${attempt}`)), 'PostToolUseFailure');
     assert.match(text, new RegExp(`第\\s*${attempt}\\s*次`));
     assert.equal(Number(text.match(/已等待\s*([\d.]+)\s*秒/)?.[1]), attempt / 10);
     assert.ok(Date.now() - started >= attempt * 100 - 15);
   }
-  assert.match(context(f.run(failure('linear-six')), 'PostToolUseFailure'), /耗尽|上限/);
+  assert.match(context(f.run(failure('linear-eleven')), 'PostToolUseFailure'), /耗尽|上限/);
 });

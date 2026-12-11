@@ -32,7 +32,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { childPolicyContext, handleChildTool, controlChild, describeChildStatus } from '../lib/child-hook.mjs';
 
 // ---------------------------------------------------------------------------
@@ -50,17 +50,19 @@ const DEFAULT_CONFIG = {
   /** 纯插件子任务提示协议，预算独立于 Stop；不是原生工具重提 API。 */
   childRetryEnabled: true,
   childRetryDelaySec: 5,
-  childRetryMaxAttempts: 5,
+  childRetryMaxAttempts: 10,
   childRetryMaxAgeSec: 0,
   /** 历史兼容设置，当前纯插件不安装客户端补丁；仅精确 0.18.3 客户端补丁支持：terminal 抛出的失败均可发起新的继续回合，仍受取消与安全守卫限制。 */
   terminalRetryEnabled: true,
-  /** 线性退避基础步长（秒）：第 n 次等待 n 倍，默认 5/10/15/20/25s。 */
+  /** 线性退避基础步长（秒）：第 n 次等待 n 倍，默认 5/10/15/…/50 秒，最多 10 次。 */
   terminalRetryDelaySec: 5,
-  terminalRetryMaxAttempts: 5,
+  terminalRetryMaxAttempts: 10,
   /** 续跑链龄上限（秒）：0 表示不按链龄过期；显式正值启用上限。 */
   terminalRetryMaxAgeSec: 0,
   /** 同一会话最多自动继续次数（用户新输入后重置）。 */
-  maxRetries: 8,
+  maxRetries: 10,
+  /** 未显式配置时跟随 maxRetries；显式值可更严格地限制重复错误。 */
+  loopGuardRepeats: 10,
   /** 首次重试前冷却秒数，之后按 cooldownFactor 递增。 */
   cooldownBaseSec: 10,
   cooldownFactor: 2,
@@ -77,8 +79,6 @@ const DEFAULT_CONFIG = {
   /** 空响应的恢复指令。 */
   emptyContinueText:
     '上一轮回复内容为空（可能是服务临时异常）。请继续完成任务并给出正常回复。',
-  /** 连续出现完全相同的错误内容达到该次数后放弃，防止无效重试刷屏。 */
-  loopGuardRepeats: 3,
   /** 仅当最后一条消息短于该长度时才做完整错误匹配（错误横幅都很短）。 */
   maxErrorLength: 500,
   /** 消息不长于该值时视为纯错误横幅，命中关键词即可判定。 */
@@ -98,7 +98,8 @@ const DEFAULT_CONFIG = {
   debug: false,
   /** 永久性错误关键词（正则，优先于临时性判定）。 */
   permanentPatterns: [
-    '\\b40[123]\\b',
+    // 400 多为上游网关抖动（loop detected / 请求被回环转发），按临时故障重试。
+    '\\b40[13]\\b',
     'unauthorized', 'unauthorised', 'forbidden', 'authentication', 'authenticat',
     'invalid[_ -]?api[_ -]?key', 'api[_ -]?key', 'apikey', 'credential', '鉴权', '认证失败', '凭证', '无效的密钥',
     'insufficient (balance|funds|quota)', 'insufficient_quota', '余额不足', '欠费', '余额已不足',
@@ -116,6 +117,9 @@ const DEFAULT_CONFIG = {
     'rate[- _]?limit', 'too many requests', '\\b429\\b', '限流', '请求过于频繁',
     '\\b50[0234]\\b', 'bad gateway', 'service unavailable', 'gateway timeout',
     'internal server error', 'upstream error',
+    // 上游网关把请求回环转发 / 上游渠道抖动：不是用户可修的错误，必须重试。
+    'loop detected', 'looped back', 'request loop', 'ext-channel', 'channel (unavailable|error)',
+    'upstream request failed', 'upstream (connection|timeout)', 'proxy error',
     'time[- _]?out', 'timed ?out', '超时',
     'econnreset', 'econnrefused', 'econnaborted', 'etimedout', 'enotfound', 'ehostunreach', 'enetunreach',
     'socket hang up', 'fetch failed',
@@ -130,6 +134,7 @@ const DEFAULT_CONFIG = {
 const STRICT_PATTERNS = [
   '当前系统繁忙', '系统繁忙', 'api error', 'internal server error', 'overloaded',
   'rate limit', 'service unavailable', 'bad gateway', 'network error',
+  'loop detected', 'looped back', 'upstream request failed',
 ];
 
 // ---------------------------------------------------------------------------
@@ -143,17 +148,18 @@ function dataDir() {
 
 function loadConfig() {
   const config = { ...DEFAULT_CONFIG };
+  let user = {};
   try {
     const file = path.join(dataDir(), 'config.json');
-    if (fs.existsSync(file)) {
-      const user = JSON.parse(fs.readFileSync(file, 'utf8'));
-      for (const key of Object.keys(DEFAULT_CONFIG)) {
-        if (user[key] !== undefined) config[key] = user[key];
-      }
+    if (fs.existsSync(file)) user = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!user || typeof user !== 'object' || Array.isArray(user)) user = {};
+    for (const key of Object.keys(DEFAULT_CONFIG)) {
+      if (user[key] !== undefined) config[key] = user[key];
     }
   } catch {
     // 配置损坏时退回默认值
   }
+  if (user.loopGuardRepeats === undefined) config.loopGuardRepeats = config.maxRetries;
   return config;
 }
 
@@ -185,6 +191,150 @@ function saveState(state) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function stopPendingDir() {
+  return path.join(dataDir(), 'stop-pending');
+}
+
+function stopKey(value) {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function stopLeasePath(sessionId) {
+  return path.join(stopPendingDir(), `${stopKey(sessionId)}.json`);
+}
+
+function stopEpochPath(scope) {
+  return path.join(stopPendingDir(), `${scope === 'global' ? 'global' : stopKey(scope)}.epoch.json`);
+}
+
+function readStopLease(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return value && Number.isInteger(value.pid) && typeof value.token === 'string' ? value : null;
+  } catch { return null; }
+}
+
+function readStopEpoch(scope) {
+  try {
+    const value = JSON.parse(fs.readFileSync(stopEpochPath(scope), 'utf8'));
+    return typeof value?.token === 'string' ? value.token : '';
+  } catch { return ''; }
+}
+
+function writeStopEpoch(scope) {
+  const file = stopEpochPath(scope);
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ token: randomUUID() }), { flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+
+function stopLockDir(key) {
+  return path.join(stopPendingDir(), `${stopKey(key)}.lock`);
+}
+
+function tryReapStopLock(directory) {
+  let stat;
+  try { stat = fs.statSync(directory); } catch (error) { return error.code === 'ENOENT'; }
+  if (Date.now() - stat.mtimeMs < 30_000) return false;
+  let owner;
+  try { owner = JSON.parse(fs.readFileSync(path.join(directory, 'owner.json'), 'utf8')); } catch { owner = null; }
+  if (owner && Date.now() - Number(owner.createdAt || 0) < 30_000 && pidAlive(owner.pid)) return false;
+  const stale = `${directory}.stale.${randomUUID()}`;
+  try { fs.renameSync(directory, stale); } catch { return false; }
+  fs.rmSync(stale, { recursive: true, force: true });
+  return true;
+}
+
+function withStopLocks(keys, action) {
+  const ordered = [...new Set(keys)].sort();
+  const release = [];
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  try {
+    for (const key of ordered) {
+      const directory = stopLockDir(key);
+      fs.mkdirSync(path.dirname(directory), { recursive: true });
+      const token = randomUUID();
+      const deadline = Date.now() + 5000;
+      while (true) {
+        try {
+          fs.mkdirSync(directory);
+          fs.writeFileSync(path.join(directory, 'owner.json'), JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }), { flag: 'wx' });
+          release.push({ directory, token });
+          break;
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          tryReapStopLock(directory);
+          if (Date.now() >= deadline) throw new Error('Stop 状态锁超时；按 fail-closed 忽略本次续跑');
+          Atomics.wait(sleeper, 0, 0, 8);
+        }
+      }
+    }
+    return action();
+  } finally {
+    for (const item of release.reverse()) {
+      try {
+        const owner = JSON.parse(fs.readFileSync(path.join(item.directory, 'owner.json'), 'utf8'));
+        if (owner.token === item.token) fs.rmSync(item.directory, { recursive: true, force: true });
+      } catch { /* Stale-lock recovery handles an incomplete owner record. */ }
+    }
+  }
+}
+
+function stopGeneration(sessionId) {
+  return { global: readStopEpoch('global'), session: readStopEpoch(`session:${sessionId}`) };
+}
+
+function sameStopGeneration(left, right) {
+  return left.global === right.global && left.session === right.session;
+}
+
+function currentStopLeaseLocked(sessionId) {
+  const file = stopLeasePath(sessionId);
+  const lease = readStopLease(file);
+  if (!lease) return null;
+  if (lease.expiresAt > Date.now() && pidAlive(lease.pid)) return { file, ...lease };
+  try { fs.unlinkSync(file); } catch {}
+  return null;
+}
+
+function createStopLeaseLocked(sessionId, ttlMs) {
+  if (currentStopLeaseLocked(sessionId)) return null;
+  const file = stopLeasePath(sessionId);
+  const lease = { pid: process.pid, token: randomUUID(), createdAt: Date.now(), expiresAt: Date.now() + ttlMs };
+  const fd = fs.openSync(file, 'wx');
+  try { fs.writeFileSync(fd, JSON.stringify(lease)); } finally { fs.closeSync(fd); }
+  return { file, ...lease };
+}
+
+function releaseStopLeaseLocked(lease) {
+  try { if (readStopLease(lease.file)?.token === lease.token) fs.unlinkSync(lease.file); } catch {}
+}
+
+function invalidateStopLease(sessionId) {
+  return withStopLocks(['global', `session:${sessionId}`], () => {
+    writeStopEpoch(`session:${sessionId}`);
+    try { fs.unlinkSync(stopLeasePath(sessionId)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  });
+}
+
+function invalidateAllStopLeases() {
+  return withStopLocks(['global'], () => {
+    writeStopEpoch('global');
+    try {
+      for (const entry of fs.readdirSync(stopPendingDir(), { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.json') && !entry.name.endsWith('.epoch.json')) fs.unlinkSync(path.join(stopPendingDir(), entry.name));
+      }
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  });
 }
 
 function log(message) {
@@ -520,6 +670,7 @@ async function runCommand(argsText, state) {
       if (durationMs !== null) {
         state.enabled = true;
         state.pausedUntil = Date.now() + durationMs;
+        invalidateAllStopLeases();
         advanceTerminalRetryReset(state);
         saveState(state);
         const warning = await cancelChildAfterSharedSave('cancel-all');
@@ -527,6 +678,7 @@ async function runCommand(argsText, state) {
       }
       state.enabled = false;
       state.pausedUntil = 0;
+      invalidateAllStopLeases();
       advanceTerminalRetryReset(state);
       saveState(state);
       const warning = await cancelChildAfterSharedSave('cancel-all');
@@ -549,6 +701,7 @@ async function runCommand(argsText, state) {
     }
     case 'reset': {
       state.sessions = {};
+      invalidateAllStopLeases();
       advanceTerminalRetryReset(state);
       saveState(state);
       const warning = await cancelChildAfterSharedSave('reset');
@@ -610,9 +763,22 @@ function fillTemplate(template, { count, config, errorText }) {
     .replaceAll('{message}', (errorText || '').slice(0, 200));
 }
 
-async function handleStop(input, config, state) {
+async function handleStop(input, config, generationAtStart) {
   const sessionId = input.sessionId;
-  const session = (state.sessions[sessionId] ||= { count: 0, repeats: 0, lastHash: '', updatedAt: 0 });
+  const stopLocks = ['global', `session:${sessionId}`];
+  const initial = withStopLocks(stopLocks, () => ({
+    generation: generationAtStart || stopGeneration(sessionId),
+    currentGeneration: stopGeneration(sessionId),
+    pending: currentStopLeaseLocked(sessionId),
+  }));
+  if (!sameStopGeneration(initial.generation, initial.currentGeneration)) {
+    log(`[cancel] session=${sessionId} Stop 事件已被更新输入或控制命令过期，忽略旧失败`);
+    return;
+  }
+  if (initial.pending) {
+    log(`[dedupe] session=${sessionId} 已有待发 Stop 续跑，跳过重复调度`);
+    return;
+  }
 
   // —— 分类：文本错误 → 截断 → transcript 兜底 ——
   const lastMessage = input.lastMessage;
@@ -621,23 +787,34 @@ async function handleStop(input, config, state) {
   if (!verdict) verdict = inspectTranscript(input.transcriptPath, config);
 
   if (!verdict) {
-    // 回合正常结束（或非错误停止）：重置计数
-    if (session.count > 0 || session.repeats > 0) {
-      session.count = 0;
-      session.repeats = 0;
-      session.lastHash = '';
-      session.updatedAt = Date.now();
-      saveState(state);
-      log(`[reset] session=${sessionId} 回合正常结束，重试计数清零`);
-    }
+    withStopLocks(stopLocks, () => {
+      writeStopEpoch(`session:${sessionId}`);
+      try { fs.unlinkSync(stopLeasePath(sessionId)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      const freshState = loadState();
+      const freshSession = freshState.sessions?.[sessionId];
+      if (freshSession && (freshSession.count > 0 || freshSession.repeats > 0)) {
+        freshSession.count = 0;
+        freshSession.repeats = 0;
+        freshSession.lastHash = '';
+        freshSession.updatedAt = Date.now();
+        saveState(freshState);
+        log(`[reset] session=${sessionId} 回合正常结束，重试计数清零`);
+      }
+    });
     return;
   }
 
   if (verdict === 'permanent') {
-    session.count = 0;
-    session.repeats = 0;
-    session.updatedAt = Date.now();
-    saveState(state);
+    withStopLocks(stopLocks, () => {
+      writeStopEpoch(`session:${sessionId}`);
+      try { fs.unlinkSync(stopLeasePath(sessionId)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      const freshState = loadState();
+      const freshSession = (freshState.sessions[sessionId] ||= { count: 0, repeats: 0, lastHash: '', updatedAt: 0 });
+      freshSession.count = 0;
+      freshSession.repeats = 0;
+      freshSession.updatedAt = Date.now();
+      saveState(freshState);
+    });
     log(`[skip] session=${sessionId} 永久性错误，不自动继续：${lastMessage.slice(0, 120)}`);
     return;
   }
@@ -648,39 +825,85 @@ async function handleStop(input, config, state) {
     return;
   }
 
-  // —— 临时性错误 / 截断 / 空响应：决定是否继续 ——
   const errorText = verdict === 'empty'
     ? '(assistant 回复为空)'
     : (lastMessage.trim() || '(assistant 消息为空，transcript 中检测到错误)');
-
-  if (session.count >= config.maxRetries) {
-    log(`[give-up] session=${sessionId} 已连续自动继续 ${session.count} 次（上限 ${config.maxRetries}），放弃`);
-    return;
-  }
-
-  // 循环守卫：完全相同的问题内容反复出现
   const hash = Buffer.from(errorText).toString('base64').slice(0, 64);
-  if (hash === session.lastHash) session.repeats += 1;
-  else session.repeats = 1;
-  session.lastHash = hash;
-  if (session.repeats > config.loopGuardRepeats) {
-    log(`[loop-guard] session=${sessionId} 相同内容连续出现 ${session.repeats} 次，停止重试`);
+  const waitBase = config;
+  let reservation;
+  try {
+    reservation = withStopLocks(stopLocks, () => {
+      if (!sameStopGeneration(initial.generation, stopGeneration(sessionId))) return { reason: 'cancelled' };
+      if (currentStopLeaseLocked(sessionId)) return { reason: 'duplicate' };
+      const freshState = loadState();
+      const freshConfig = loadConfig();
+      if (!stateEnabled(freshState, freshConfig)) return { reason: 'disabled' };
+      const freshSession = (freshState.sessions[sessionId] ||= { count: 0, repeats: 0, lastHash: '', updatedAt: 0 });
+      if (freshSession.count >= freshConfig.maxRetries) return { reason: 'budget' };
+      const repeats = hash === freshSession.lastHash ? freshSession.repeats + 1 : 1;
+      if (repeats > freshConfig.loopGuardRepeats) return { reason: 'loop' };
+      const nextCount = freshSession.count + 1;
+      const wait = cooldownMs(nextCount, freshConfig);
+      const lease = createStopLeaseLocked(sessionId, wait + 120_000);
+      freshSession.count = nextCount;
+      freshSession.repeats = repeats;
+      freshSession.lastHash = hash;
+      freshSession.updatedAt = Date.now();
+      try { saveState(freshState); }
+      catch (error) { releaseStopLeaseLocked(lease); throw error; }
+      return { lease, count: nextCount, wait, config: freshConfig };
+    });
+  } catch (error) {
+    log(`[skip] session=${sessionId} 无法安全登记 Stop 续跑，按 fail-closed 放弃：${error.message}`);
+    return;
+  }
+  if (!reservation.lease) {
+    const messages = {
+      cancelled: '等待期间检测到新输入、暂停或重置',
+      duplicate: '另一个 Stop 进程已取得续跑租约',
+      disabled: 'auto-continue 已关闭或暂停',
+      budget: '自动继续预算已耗尽',
+      loop: '相同错误重复守卫已触发',
+    };
+    log(`[skip] session=${sessionId} ${messages[reservation.reason] || '未取得 Stop 续跑租约'}`);
     return;
   }
 
-  session.count += 1;
-  session.updatedAt = Date.now();
-  saveState(state);
-
-  const wait = cooldownMs(session.count, config);
-  log(`[continue] session=${sessionId} 第 ${session.count}/${config.maxRetries} 次自动继续（${verdict}），` +
+  const { lease, count, wait, config: scheduledConfig } = reservation;
+  log(`[continue] session=${sessionId} 第 ${count}/${scheduledConfig.maxRetries} 次自动继续（${verdict}），` +
       `冷却 ${Math.round(wait / 1000)}s，内容：${errorText.slice(0, 120)}`);
   await sleep(wait);
 
-  const template = verdict === 'truncation' ? config.truncationContinueText
-    : verdict === 'empty' ? config.emptyContinueText
-    : (state.customMessage || config.continueText);
-  stopContinue(fillTemplate(template, { count: session.count, config, errorText }));
+  try {
+    withStopLocks(stopLocks, () => {
+      if (!sameStopGeneration(initial.generation, stopGeneration(sessionId))) {
+        log(`[cancel] session=${sessionId} 等待期间收到新输入、关闭、暂停或重置，忽略旧 Stop 结果`);
+        releaseStopLeaseLocked(lease);
+        return;
+      }
+      const current = currentStopLeaseLocked(sessionId);
+      if (!current || current.token !== lease.token) {
+        log(`[cancel] session=${sessionId} 等待期间 Stop 租约已失效，忽略旧结果`);
+        return;
+      }
+      const freshState = loadState();
+      const freshConfig = loadConfig();
+      if (!stateEnabled(freshState, freshConfig) || freshState.sessions?.[sessionId]?.count !== count
+        || count > freshConfig.maxRetries) {
+        log(`[cancel] session=${sessionId} 等待期间已关闭、暂停或重置，忽略旧 Stop 结果`);
+        releaseStopLeaseLocked(lease);
+        return;
+      }
+      const template = verdict === 'truncation' ? freshConfig.truncationContinueText
+        : verdict === 'empty' ? freshConfig.emptyContinueText
+        : (freshState.customMessage || freshConfig.continueText);
+      stopContinue(fillTemplate(template, { count, config: freshConfig, errorText }));
+      releaseStopLeaseLocked(lease);
+    });
+  } catch (error) {
+    log(`[error] session=${sessionId} 发出 Stop 续跑失败：${error.message}`);
+    try { withStopLocks(stopLocks, () => releaseStopLeaseLocked(lease)); } catch {}
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -729,6 +952,8 @@ async function main() {
   }
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return;
   const input = normalizeInput(rawInput);
+  const stopGenerationAtStart = input.event === 'Stop'
+    ? withStopLocks(['global', `session:${input.sessionId}`], () => stopGeneration(input.sessionId)) : null;
   const config = loadConfig();
   const state = loadState();
 
@@ -771,6 +996,7 @@ async function main() {
       }
       // 历史 terminal 合成继续不是人工输入，不能补充自己的 Stop 重试预算。
       if (input.inputSource === 'auto-resume-terminal' || input.prompt.startsWith('[zcode-auto-resume:terminal]')) return;
+      invalidateStopLease(input.sessionId);
       // Stop 计数独立处理，child 存储故障不能挡住旧路径的用户输入重置。
       const session = state?.sessions?.[input.sessionId];
       if (session && (session.count > 0 || session.repeats > 0)) {
@@ -796,7 +1022,7 @@ async function main() {
         log(`[skip] auto-continue 当前处于关闭/暂停状态`);
         return;
       }
-      await handleStop(input, config, state);
+      await handleStop(input, config, stopGenerationAtStart);
     }
   } catch (error) {
     log(`[error] 处理 ${input.event || '未知事件'} 失败：${error && error.stack || error}`);
