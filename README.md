@@ -262,6 +262,8 @@ child 使用短持有跨进程锁、唯一临时文件与原子替换，多文�
 
 ```bash
 node --test tests/*.test.mjs
+node --test tests/e2e/patched-artifact.test.mjs
+node tests/e2e/run-e2e.mjs --retries 2   # 假上游：期望 3 次请求、5s/10s 退避
 node --check hooks/auto-continue.mjs
 node --check lib/child-retry.mjs
 node --check lib/child-hook.mjs
@@ -270,7 +272,7 @@ git diff --check
 
 测试覆盖纯 reducer、10 次线性预算、接受/完成区分、实际 Node hook 输出格式、并发去重、等待取消、会话隔离、迟到事件、不同代理不合链、损坏存储 fail closed、控制失败与工具正文不落盘。测试使用临时目录和缩短的等待，不修改实际客户端。
 
-**验证层级**：单元/子进程测试通过 ≠ 插件已被当前进程加载 ≠ 真实 provider 或后台任务故障已经恢复。真实模型故障的端到端自动重发验证未执行，不应把测试通过写成恢复保证。
+**验证层级**：`tests/*.test.mjs` 是单元/子进程层；`tests/e2e/` 用本地假上游 + 隔离数据目录真跑 `zcode` CLI，能证明“请求被重发了几次、间隔多少、上游恢复后能否跑完”。2026-12-11 实测：`loop detected` 触发 11 次请求（首次 + 10 次重试，5→50 秒线性），`flaky` 模式重试后回合正常完成，401 与上下文超限只请求 1 次。真实 provider 的自然抖动仍建议看日志复核。
 
 ## 请求层补丁与历史脚本
 

@@ -49,9 +49,23 @@ always-retry: patched（上游抖动强制重试，线性 5/10/15/…/50 秒，�
 
 ### 2.4 测试
 
+单元 / 集成：
+
 ```text
 node --test tests/*.test.mjs   →  295 tests, 295 pass, 0 fail
+node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 ```
+
+端到端（2026-12-11 实测：真实 `zcode.cjs` + 本地假上游，隔离 `ZCODE_DATA_BASE_DIR`，不碰真实会话）：
+
+| 场景 | 结果 |
+| --- | --- |
+| `loop`：400 `loop detected: request looped back from upstream ext-channel…` | **11 次请求**（首次 + 10 次重试），间隔 5.07 / 10.03 / 15.05 / 20.04 / 25.06 / 30.07 / 35.06 / 40.03 / 45.04 / 50.04 秒，累计 275.5s 后才报错 |
+| `flaky`：第 1 次 400，第 2 次正常返回 | 间隔 5.08s 后重试，回合 `exit 0` 正常完成 |
+| `auth`：401 invalid api key | 只请求 1 次即停 |
+| `context`：400 context length exceeded | 只请求 1 次即停 |
+
+复现命令见 §5；`tests/e2e/patched-artifact.test.mjs` 还会直接从已打补丁的 `zcode.cjs` 切出判定/退避函数在 `vm` 里回归（防止“补丁在、行为变”）。
 
 新增 `tests/always-retry-patch.test.mjs`（7 个用例）：补丁幂等、loop detected/upstream failed/协议异常强制重试、取消/上下文/鉴权/配额/模型不存在不重试、attempt 上限、线性退避与 retry-after、版本与残缺 marker 拒绝。
 
@@ -59,11 +73,11 @@ node --test tests/*.test.mjs   →  295 tests, 295 pass, 0 fail
 
 | 项 | 状态 |
 | --- | --- |
-| 请求层 always-retry | 已 apply，待重启客户端验证 |
+| 请求层 always-retry | 已 apply；已用真实 CLI + 假上游端到端验证 10 次重试 |
 | 插件缓存 | 已升到 `0.2.0`（`plugins install zcode-auto-resume@zcode-auto-resume-local`），hooks=5、skills=1、commands=1 |
 | cron 补丁（app.asar） | 代码与测试已通过，**未对本机 app.asar 执行 apply**；风险高于收益，留作可选 |
-| 真实故障端到端 | 未做（需要真实上游抖动）；不要写成“已验证恢复” |
-| GitHub push | 见 §6 |
+| 真实上游故障 | 假上游已证明路径成立；真实 `loop detected` 需自然复现，重启客户端后观察日志 |
+| GitHub push | 已推送 `fix/upstream-retry-018`（提交 `665d52f`），本轮测试补充见 §6 |
 
 ## 4. 决策记录（血泪教训，别回退）
 
@@ -86,6 +100,14 @@ node scripts/patch-always-retry.mjs apply      # 备份 + 打补丁（本机已�
 node scripts/patch-always-retry.mjs revert     # 精确还原
 
 node --test tests/*.test.mjs                   # 295 通过
+node --test tests/e2e/patched-artifact.test.mjs # 对已打补丁的客户端做逻辑回归
+
+# 端到端（会启动本地假上游和一个隔离的 CLI 进程；约 4.6 分钟 / 默认 10 次重试）
+node tests/e2e/run-e2e.mjs                    # loop detected：期望 11 次请求、线性退避
+node tests/e2e/run-e2e.mjs --retries 1        # 冒烟：期望 2 次请求
+node tests/e2e/run-e2e.mjs --mode flaky       # 第 1 次失败、第 2 次成功，期望 exit 0
+node tests/e2e/run-e2e.mjs --mode auth        # 鉴权失败：期望只请求 1 次
+node tests/e2e/run-e2e.mjs --mode context     # 上下文超限：期望只请求 1 次
 
 # 插件更新（必须在仓库根目录执行）
 node "F:\AdobeAll\ZCode\resources\glm\zcode.cjs" plugins install "zcode-auto-resume@zcode-auto-resume-local"
@@ -102,7 +124,7 @@ node "F:\AdobeAll\ZCode\resources\glm\zcode.cjs" plugins install "zcode-auto-res
 
 ## 7. 后续可做（按优先级）
 
-1. 重启 ZCode 后，用一条会触发 `loop detected` 的请求实测：日志里应出现连续 `retry` 记录而不是立刻 `turn.failed`。
+1. 重启 ZCode 让补丁进入内存；之后再遇到 `loop detected` 时，日志里应出现连续 retry 记录而不是立刻 `turn.failed`（假上游已证明代码路径，真实上游只差一次自然复现）。
 2. 给请求层补丁加一个开关（`ZCODE_ALWAYS_RETRY_DISABLED=1`），避免少数确定性 4xx 也要等 4.6 分钟。
 3. 若确认桌面端 `app.asar` 里也存在独立的请求重试循环，再补一个 ASAR 版 always-retry（当前证据显示模型请求只在 `glm/zcode.cjs`）。
 4. 把 cron 补丁做成插件可调用的安装命令（现在是独立脚本），降低用户心智负担。

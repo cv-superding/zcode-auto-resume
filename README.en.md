@@ -241,6 +241,8 @@ Runtime files: `.zcode-plugin/plugin.json`, `commands/auto-continue.md`, `hooks/
 
 ```bash
 node --test tests/*.test.mjs
+node --test tests/e2e/patched-artifact.test.mjs
+node tests/e2e/run-e2e.mjs --retries 2   # fake upstream: expect 3 requests, 5s/10s backoff
 node --check hooks/auto-continue.mjs
 node --check lib/child-retry.mjs
 node --check lib/child-hook.mjs
@@ -249,7 +251,7 @@ git diff --check
 
 Tests cover the pure reducer, ten-attempt linear budgeting, accepted/completion distinction, real Node hook subprocess output, concurrent deduplication, cancellation during waits, session isolation, stale events, distinct-agent identity, malformed-storage fail-closed behavior, control failures and exclusion of tool payloads from persistence. Tests use temporary directories and short waits; they do not modify the actual client.
 
-**Verification levels:** unit/subprocess tests passing ≠ the current process loaded the plugin ≠ a real provider/background failure has recovered. End-to-end automatic resubmission after a real model failure has not been performed; test success is not a recovery guarantee.
+**Verification levels:** `tests/*.test.mjs` is the unit/subprocess layer; `tests/e2e/` runs the real `zcode` CLI against a local fake upstream with an isolated data directory, so it can prove how many requests were re-sent, at what intervals, and whether the turn finishes once the upstream heals. Measured on 2026-12-11: `loop detected` produced 11 requests (first + 10 retries, 5→50s linear), `flaky` recovered and exited 0, while 401 and context-length failures stopped after one request. Natural failures from the real provider should still be confirmed in the logs.
 
 ## Request-layer patch and historical scripts
 
