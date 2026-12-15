@@ -142,3 +142,39 @@ test('退避是线性 5/10/15/…/50 秒，且尊重 provider retry-after', () =
     [5, 10, 15, 20, 25, 30, 35, 40, 45, 50],
   );
 });
+
+/** 从真实 bundle 里切出回合级续跑判定（lhi）以及注入的重开策略。 */
+function loadTurnRecovery() {
+  const text = fs.readFileSync(locateBundle(), 'utf8');
+  const helperStart = text.indexOf('/*zcode-auto-resume:empty-response-retry:');
+  assert.ok(helperStart >= 0, '回合级续跑补丁未应用');
+  const helperEnd = text.indexOf('/*zcode-auto-resume:empty-response-retry:end*/') + 1;
+  const helper = text.slice(helperStart, text.indexOf('/*zcode-auto-resume:empty-response-retry:end*/', helperStart)
+    + '/*zcode-auto-resume:empty-response-retry:end*/'.length);
+  const lhiMatch = /function ([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\)\{if\(__zcodeAutoResumeShouldRecoverTurnFailure/.exec(text);
+  assert.ok(lhiMatch, '续跑判定里没有重开策略');
+  const lhi = text.slice(lhiMatch.index, functionBodyEnd(text, text.indexOf('{', lhiMatch.index)));
+  const tableName = /return ([A-Za-z_$][\w$]*)\[\w+\.state\.streamRecoveryRetryCount\]/.exec(lhi)[1];
+  const source = [
+    helper,
+    'const wEc=new Set();',
+    'const cVe=()=>false;',
+    `const ${tableName}=[5000,10000,15000,20000,25000,30000,35000,40000,45000,50000];`,
+    lhi,
+    `({decide:(error,count,turnNumber=9)=>${lhiMatch[1]}({error,providerId:"magpie",turnNumber,state:{streamRecoveryRetryCount:count}})})`,
+  ].join('\n');
+  return vm.runInNewContext(source, {}, { filename: 'zcode.cjs#recovery' });
+}
+
+test('线上那种「流中途中断 + 已输出内容」会重开这一轮（最多 10 次）', () => {
+  const runtime = loadTurnRecovery();
+  const upstreamFailed = Object.assign(new Error('Upstream request failed'), {
+    name: 'ProviderBusinessError',
+    code: 'PROVIDER_BUSINESS_ERROR',
+  });
+  assert.equal(runtime.decide(upstreamFailed, 0), 5000, '第一次重开等 5 秒');
+  assert.equal(runtime.decide(upstreamFailed, 9), 50000, '第十次重开等 50 秒');
+  assert.equal(runtime.decide(upstreamFailed, 10), undefined, '用完 10 次必须停');
+  assert.equal(runtime.decide({ reason: 'cancelled' }, 0), undefined, '用户取消不重开');
+  assert.equal(runtime.decide(new Error('invalid api key'), 0), undefined, '鉴权失败不重开');
+});

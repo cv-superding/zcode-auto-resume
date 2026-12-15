@@ -129,14 +129,54 @@ node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 | 空响应模式 | 见 §2.5，22 次请求 / 331 秒 |
 | 单测 | 302 通过（新增结构锚点改名用例、heal 两个用例） |
 
+### 2.8 流中途断掉（2026-12-15 下午，第三次“依旧没重试”的真因）
+
+现象：用户新截图「Upstream request failed」，已工作 6 分 30 秒后停下，仍然只有「继续」。
+
+日志证据（`zcode-2026-12-15.jsonl`，turn_ba042578）：
+
+| attempt | 时长 | retryable | 后续 |
+| --- | --- | --- | --- |
+| 1 | 74.1s | true | 5s 后重试（补丁生效） |
+| 2 | 47.1s | true | 10s 后重试（补丁生效） |
+| 3 | 110.8s | **false** | `canRetry:false` → `turn.failed` |
+
+attempt 3 的 `model.sdk.stream.failed` 上下文写得很清楚：
+
+```
+chunkCounts: {start:1, "start-step":1, "reasoning-start":1, "reasoning-delta":3, "reasoning-end":1}
+emittedRetryBoundaryEvent: true   errorChunkCount: 0   textDeltaChars: 0   toolCallCount: 0
+error: ProviderBusinessError "Upstream request failed" (PROVIDER_BUSINESS_ERROR)
+```
+
+也就是说：**请求层补丁是好的**（前两次都是它按 5s/10s 重试的），但第三次是在流已经吐了 3 段 reasoning 之后断的，`emittedRetryBoundaryEvent=true`，原生「已经给用户看过内容就不能重发」的规则把它判成不可重试——这是有意设计，重发会把半截内容重复一遍。
+
+正确机制是客户端自带的 **streamRecovery**（丢弃这一轮的 assistant 消息、等一下、把整轮重跑），但原生只对「Start Plan 忙」类供应商开放（`wEc.has(providerId) && cVe(error)`）。
+
+修复：把 `patch-empty-response-retry.mjs` 升到 v4，续跑判定改成
+
+```js
+function lhi(e){if(__zcodeAutoResumeShouldRecoverTurnFailure(e.error)   // 新增：非确定性失败一律重开
+  ||__zcodeAutoResumeIsEmptyResponse(e.error)
+  ||(!(e.turnNumber<=0)&&wEc.has(e.providerId)&&cVe(e.error)))        // 原生：Start Plan 忙
+  return ihi[e.state.streamRecoveryRetryCount]}
+```
+
+- 新策略 `lib/stream-recovery-policy.mjs`：沿 cause 链走，遇到取消 / 鉴权 / 余额 / 配额 / 上下文 / 模型不存在就拒绝，其余一律允许重开（用户要求“不管什么情况都试 10 次”，上限由 `ihi` 的 10 档表封顶）。
+- 调用点在主回合循环里：命中后会 `persistAssistantMessage(..., finish:"start_plan_admission_retry_discarded")`、`abandon("model_failed")`、`await sleep(ihi[count])`、`return "continue"`——即丢弃半截消息、等 5/10/…/50 秒、整轮重跑。
+- 旧 v3 补丁可**原地升级**：`probeBundle` 返回 `stale`，`applyPatch` 只替换注入块与判定函数、沿用原备份，不需要先 revert。
+
+验证：`tests/e2e/patched-artifact.test.mjs` 直接从真实 bundle 切出 `lhi` 在 vm 里跑——`ProviderBusinessError("Upstream request failed")` 在 count 0 返回 5000、count 9 返回 50000、count 10 返回 undefined（停），`cancelled` 与 `invalid api key` 返回 undefined。单测 305 通过。
+
 ## 3. 当前状态 / 未做
 
 | 项 | 状态 |
 | --- | --- |
 | 请求层 always-retry | 已 apply（v2 结构锚点）；真实 CLI + 假上游 11 次请求 / 286 秒验证通过 |
+| 回合级续跑 empty-response v4 | 已 apply：空响应 + 流中途中断都会重开整轮，最多 10 次；真实 bundle 切函数回归通过 |
 | 空响应 empty-response | 已 apply（v3 结构锚点）；假上游实测 22 次请求 / 331 秒才最终失败 |
-| 自愈钩子 heal-patch | 已接入 SessionStart；模拟“更新冲掉补丁”后自动重打并提示重启（`tests/heal-patch.test.mjs`） |
-| 插件缓存 | 已升到 `0.2.1`（`plugins install zcode-auto-resume@zcode-auto-resume-local`） |
+| 自愈钩子 heal-patch | 已接入 SessionStart；补丁被冲掉/旧版本时自动重打或升级，并提示重启 |
+| 插件缓存 | 已升到 `0.2.2`（`plugins install zcode-auto-resume@zcode-auto-resume-local`） |
 | cron 补丁（app.asar） | 代码与测试已通过，**未对本机 app.asar 执行 apply**；风险高于收益，留作可选 |
 | 真实上游故障 | 12/14 客户端原地更新把两个补丁静默冲掉，表现为“还是直接报错”；新锚点 + 自愈已修复 |
 | GitHub push | `main` + `v0.2.0` 已推送；结构锚点 / 自愈 / 空响应见后续提交与 `v0.2.1` |

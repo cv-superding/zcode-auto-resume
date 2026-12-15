@@ -21,6 +21,7 @@
 **先看三层区别：**
 
 - **请求层（最关键）**：`scripts/patch-always-retry.mjs` 在客户端模型请求重试点加一条「强制再试」分支。上游抖动（`loop detected`、`request looped back`、`Upstream request failed`、未知 4xx 业务码、协议异常等）即使被判成不可重试，也会继续重试 **最多 10 次**，等待 **5 / 10 / 15 / … / 50 秒**，始终沿用同一 provider、模型和账号。主代理和子代理走同一条请求路径，因此两层都受益。补丁前后镜像备份，`revert` 可逐字节还原。
+- **回合层（流已经吐过内容）**：`scripts/patch-empty-response-retry.mjs` 负责流建起来之后才失败的情况（空响应、流中途断掉、`Upstream request failed`）。这类不能重发请求，只能丢弃这一轮的半截消息、等 5–50 秒、把整轮重跑，同样最多 10 次。
 - **Stop 路径**：识别回合结束时收到的临时错误文本、截断或空回复，退避后请求一次继续（默认上限 10 次）。
 - **子任务路径**：识别 Agent / Task / SendMessage 暴露给工具钩子的失败，默认实际等待 **5 / 10 / 15 / … / 50 秒，最多 10 次重试，不含初次调用**，随后注入上下文，请父模型继续同一子任务。**插件完成等待、发出提示，不等于已执行原生重发。**
 
@@ -280,7 +281,11 @@ git diff --check
 
 本次版本的核心是请求层补丁 [patch-always-retry.mjs](scripts/patch-always-retry.mjs)：它把原生重试判定包一层「强制再试」，并把退避改成线性 5/10/15/…/50 秒，尝试上限沿用原生 `maxAttempts`（默认 11 = 首次 + 10 次重试）。插件缓存装好后再执行 `apply`，重启客户端生效；`revert` 用哈希校验过的备份精确还原。
 
-第二处是 [patch-empty-response-retry.mjs](scripts/patch-empty-response-retry.mjs)：上游有时会「正常结束但零内容」（`finishReason=other`、文本/工具/token 全为 0），这条错误在流结束后才校验，落在请求重试循环之外，默认一次就整轮失败。补丁把 `empty_model_response` 接入客户端自带的 `streamRecoveryRetryCount` 续跑通道，并把延迟表从 5 档扩到 10 档（5/10/15/…/50 秒）。
+第二处是 [patch-empty-response-retry.mjs](scripts/patch-empty-response-retry.mjs)：处理所有「请求已经发出去、流也建起来了之后才失败」的情况，把它们接进客户端自带的 `streamRecoveryRetryCount` 通道——丢弃这一轮的 assistant 消息、等 5/10/…/50 秒、整轮重跑，最多 10 次。
+
+- 空响应：上游「正常结束但零内容」（`finishReason=other`、文本/工具/token 全为 0），这条校验在流结束后才跑，落在请求重试循环之外。
+- 流中途中断：已经吐了一部分正文或思考，然后 `Upstream request failed` / socket 断掉。这种**不能**重发请求（会把半截内容重复一遍，原生也正因此把它标成不可重试），只能重开整轮。
+- 判定见 `lib/stream-recovery-policy.mjs`：沿 cause 链排除取消、鉴权、余额/配额、上下文超限、模型不存在，其余一律重开；次数由延迟表长度封顶。
 
 `status` / `apply` / `revert` 都会先做版本与锚点校验：只对 **0.18.4**、且锚点唯一的 bundle 动手；任何不一致（版本变了、已被别的补丁改过、marker 残缺）都直接拒绝，不写盘。helper 比对按统一换行处理，仓库在 CRLF/LF 之间切换不会误判。锚点是结构正则而不是符号名，`s2a`/`Mle` 这类重建后的新名字同样能命中。
 

@@ -134,7 +134,10 @@ function fail(message, details) {
   process.exitCode = 1;
 }
 
-const expectedHits = mode === 'loop' ? retries + 1 : mode === 'flaky' ? okAfter + 1 : mode === 'empty' ? null : 1;
+const expectedHits = mode === 'loop' ? retries + 1
+  : mode === 'flaky' ? okAfter + 1
+    : mode === 'empty' || mode === 'stream' ? null
+      : 1;
 try {
   await waitForServer();
   const result = await runZcode();
@@ -150,6 +153,14 @@ try {
     else if (!/no text/i.test(result.output)) fail('最终报错不是空响应', [...summary, result.output.slice(-1500)]);
     else {
       console.log('PASS: 空响应被续跑，最终仍为空才失败（含每次尝试的内部重试）');
+      console.log(summary.join('\n'));
+    }
+  } else if (mode === 'stream') {
+    if (hits.length < okAfter + 1) fail('流中断后没有重新开这一轮', [...summary, result.output.slice(-1500)]);
+    else if (result.code !== 0) fail('上游恢复后本应成功结束', [...summary, result.output.slice(-1500)]);
+    else if (!/stream recovered/i.test(result.output)) fail('最终回复不是恢复后的正常内容', [...summary, result.output.slice(-1500)]);
+    else {
+      console.log('PASS: 流中断 ' + okAfter + ' 次都被重开，恢复后回合正常完成');
       console.log(summary.join('\n'));
     }
   } else if (hits.length !== expectedHits) {

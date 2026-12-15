@@ -33,6 +33,27 @@ test('锚点不唯一或版本不支持时拒绝修改', () => {
   assert.throws(() => patchBundle(broken, '0.18.4'), /唯一/);
 });
 
+test('旧版（v3）补丁可以原地升级到 v4，不丢备份', () => {
+  const v4 = patchBundle(SAMPLE, '0.18.4').text;
+  const block = /\/\*zcode-auto-resume:empty-response-retry:0\.18\.4:v4\*\/[\s\S]*?\/\*zcode-auto-resume:empty-response-retry:end\*\//;
+  const v3Block = [
+    '/*zcode-auto-resume:empty-response-retry:0.18.4:v3*/',
+    'function __zcodeAutoResumeIsEmptyResponse(error){return true}',
+    '/*zcode-auto-resume:empty-response-retry:end*/',
+  ].join('\n');
+  const v3Lhi = 'function $pi(e){if(__zcodeAutoResumeIsEmptyResponse(e.error)||(!(e.turnNumber<=0)&&(__zcodeAutoResumePendingAdmission(e.error)||Fxc.has(e.providerId)&&hWe(e.error))))return jpi[e.state.streamRecoveryRetryCount]}';
+  const old = v4
+    .replace(block, v3Block)
+    .replace(/function \$pi\(e\)\{if\(__zcodeAutoResumeShouldRecoverTurnFailure[\s\S]*?streamRecoveryRetryCount\]\}/, v3Lhi);
+  assert.equal(inspectBundle(old, '0.18.4').state, 'stale');
+
+  const upgraded = patchBundle(old, '0.18.4');
+  assert.equal(upgraded.changes, 1);
+  assert.equal(inspectBundle(upgraded.text, '0.18.4').state, 'patched');
+  assert.ok(upgraded.text.includes('__zcodeAutoResumeShouldRecoverTurnFailure(e.error)'));
+  assert.ok(upgraded.text.includes('jpi=[5e3,1e4,15e3,2e4,25e3,3e4,35e3,4e4,45e3,5e4]'));
+});
+
 test('空响应判定覆盖 context.reason、message 与嵌套 cause', () => {
   assert.equal(isEmptyResponseFailure({ context: { reason: 'empty_model_response' } }), true);
   assert.equal(isEmptyResponseFailure({ message: 'Model returned no text, no tool calls, and no usage before completing the turn.' }), true);

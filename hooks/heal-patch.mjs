@@ -37,7 +37,7 @@ async function main() {
   for (const step of steps) {
     const status = step.probe(fs.readFileSync(file, 'utf8'), version);
     if (status.state === 'patched') continue;
-    if (status.state !== 'original') { blocked.push(`${step.label}: ${status.reason || status.state}`); continue; }
+    if (status.state !== 'original' && status.state !== 'stale') { blocked.push(`${step.label}: ${status.reason || status.state}`); continue; }
     try {
       if (step.apply({ file, quiet: true }) === 'applied') applied.push(step.label);
     } catch (error) { blocked.push(`${step.label}: ${error.message}`); }

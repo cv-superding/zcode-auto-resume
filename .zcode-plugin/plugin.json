@@ -1,7 +1,7 @@
 {
   "name": "zcode-auto-resume",
-  "version": "0.2.1",
-  "description": "当模型请求遇到上游抖动（loop detected / upstream request failed / 5xx / 超时 / 网络错误 / 空响应）时自动重试：客户端补丁按 5/10/15/…/50 秒线性退避、最多 10 次，沿用同一 provider 与模型；补丁按代码结构定位、不依赖压缩符号，客户端原地更新后由 SessionStart 钩子自动重打。",
+  "version": "0.2.2",
+  "description": "当模型请求遇到上游抖动（loop detected / upstream request failed / 5xx / 超时 / 网络错误 / 空响应 / 流中途中断）时自动重试：请求层按 5/10/15/…/50 秒线性退避最多 10 次，流已输出一部分后断掉则丢弃这一轮、重开整轮最多 10 次。补丁按代码结构定位，客户端原地更新后由 SessionStart 钩子自动重打。",
   "author": {
     "name": "zcode-auto-resume contributors"
   },
