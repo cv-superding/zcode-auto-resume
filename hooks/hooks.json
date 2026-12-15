@@ -6,6 +6,17 @@
           {
             "type": "process",
             "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/heal-patch.mjs"],
+            "timeoutMs": 60000,
+            "statusMessage": "auto-continue: 补丁自愈（客户端更新后自动重打）"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
             "args": ["${ZCODE_PLUGIN_ROOT}/hooks/auto-continue.mjs"],
             "timeoutMs": 10000,
             "statusMessage": "auto-continue: 注入子任务有界重试协议"

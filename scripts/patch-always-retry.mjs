@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZCode 客户端"永不放弃"重试补丁（0.18.4）。
+ * ZCode 客户端"永不放弃"重试补丁。
  *
  * 原生模型请求重试只在分类器判定 retryable 时生效；上游网关抖动
  * （loop detected / request looped back、Upstream request failed、未知 4xx 业务码等）
@@ -10,11 +10,12 @@
  *   - 原生判定为不可重试 → 由 lib/model-retry-policy.mjs 决定是否强制重试；
  *   - 退避改为线性 5/10/15/…/50 秒（不再是 2 的指数）。
  *
+ * 锚点是"代码形状"而不是压缩后的符号名：客户端每重新打包一次，
+ * 变量名都会整体换掉（OOa→s2a、_le→Mle…），按名字找必然失效。
+ *
  * 不切换 provider / model / 账号，不重放工具调用，不修改流边界、工具执行与权限逻辑。
- * 尝试次数上限仍是原生 retry.maxAttempts（默认 11 = 首次 + 10 次重试）。
  *
  * node scripts/patch-always-retry.mjs status | apply | revert [--json]
- * 路径：ZCODE_CJS_PATH / scripts/.local-paths.json 的 zcodeCjs / 常见安装位置。
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -26,21 +27,24 @@ import { pathToFileURL } from 'node:url';
 import { alwaysRetryFailure, shouldForceRetry, linearRetryDelayMs } from '../lib/model-retry-policy.mjs';
 import { functionBodyEnd } from './patch-retry-table.mjs';
 
-export const MARKER = '/*zcode-auto-resume:always-retry:0.18.4:v1*/';
-export const END_MARKER = '/*zcode-auto-resume:always-retry:0.18.4:end*/';
-const SUPPORTED = new Set(['0.18.4']);
+export const MARKER = '/*zcode-auto-resume:always-retry:0.18.4:v2*/';
+export const END_MARKER = '/*zcode-auto-resume:always-retry:end*/';
+export const SUPPORTED = Object.freeze(['0.18.4']);
+
 const ID = '[A-Za-z_$][\\w$]*';
 
+// function X(e){let Y=<classify>(e.error).providerErrorCode;return e.emittedRetryBoundaryEvent||! ...
 const DECISION_SIGNATURE = new RegExp(
-  `function (${ID})\\((${ID})\\)\\{let ${ID}=EM\\(\\2\\.error\\)\\.providerErrorCode;return \\2\\.emittedRetryBoundaryEvent\\|\\|!`,
+  `function (${ID})\\((${ID})\\)\\{let ${ID}=[A-Za-z_$][\\w$]*\\(\\2\\.error\\)\\.providerErrorCode;return \\2\\.emittedRetryBoundaryEvent\\|\\|!`,
 );
+// function X(e,t,n){let o=e.baseDelayMs*e.backoffFactor**Math.max(0,t-1) ...
 const BACKOFF_SIGNATURE = new RegExp(
   `function (${ID})\\((${ID}),(${ID}),(${ID})\\)\\{let ${ID}=\\2\\.baseDelayMs\\*\\2\\.backoffFactor\\*\\*Math\\.max\\(0,\\3-1\\)`,
 );
 
 const normalizeEol = value => value.replace(/\r\n/g, '\n');
 
-const helperSource = () => normalizeEol([
+export const helperSource = () => normalizeEol([
   MARKER,
   alwaysRetryFailure.toString(),
   shouldForceRetry.toString(),
@@ -50,18 +54,10 @@ const helperSource = () => normalizeEol([
   END_MARKER,
 ].join('\n'));
 
-function digest(bytes) {
-  return createHash('sha256').update(bytes).digest('hex');
-}
+export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function uniqueMatch(text, pattern, label) {
-  const matches = [...text.matchAll(new RegExp(pattern.source, 'g'))];
-  if (matches.length !== 1) throw new Error(`${label}: 需要唯一匹配，实际 ${matches.length} 处；未做修改`);
-  return matches[0];
+function matches(text, pattern) {
+  return [...text.matchAll(new RegExp(pattern.source, 'g'))];
 }
 
 function definitionAt(text, match) {
@@ -69,56 +65,90 @@ function definitionAt(text, match) {
   const argsEnd = text.indexOf(')', start + match[0].indexOf('('));
   const bodyStart = text.indexOf('{', argsEnd);
   const end = functionBodyEnd(text, bodyStart);
-  return { start, end, name: match[1], args: match.slice(2).filter(Boolean), text: text.slice(start, end) };
+  return {
+    start, end, name: match[1], args: match.slice(2).filter(Boolean),
+    text: text.slice(start, end),
+  };
 }
 
+const WRAPPER_SIGNATURE = new RegExp(
+  `function (${ID})\\((${ID})\\)\\{return __zcodeAutoResumeNativeRetryDecision\\(\\2\\)\\|\\|__zcodeAutoResumeForcedRetry\\(\\2\\)\\}`,
+);
+const DELAY_SIGNATURE = new RegExp(
+  `function (${ID})\\(${ID},(${ID}),(${ID})\\)\\{let __zcodeAutoResumeDelay=__zcodeAutoResumeLinearDelay\\(\\2\\);`
+  + `return (${ID})\\(\\3,__zcodeAutoResumeDelay\\)\\?\\3:__zcodeAutoResumeDelay\\}`,
+);
+
 /**
- * 只读检查。state: original | patched | incomplete
+ * 只读探测，永不抛错。state: patched | original | unsupported | unknown
  */
-export function inspectBundle(text, version) {
-  if (!SUPPORTED.has(version)) throw new Error(`不支持 ZCode ${version} 的 always-retry 补丁；未做修改`);
+export function probeBundle(text, version) {
+  if (!SUPPORTED.includes(version)) return { state: 'unsupported', version, reason: `不支持 ZCode ${version}` };
   const hasMarker = text.includes(MARKER);
   const hasEnd = text.includes(END_MARKER);
-  if (hasMarker !== hasEnd) throw new Error('发现残缺 always-retry 标记；未做修改');
+  if (hasMarker !== hasEnd) return { state: 'unknown', version, reason: '残缺 always-retry 标记' };
   if (hasMarker) {
-    if (text.split(MARKER).length !== 2 || !normalizeEol(text).includes(helperSource())) throw new Error('always-retry 补丁内容与标记不一致；未做修改');
-    if (!text.includes('__zcodeAutoResumeNativeRetryDecision(') || !text.includes('__zcodeAutoResumeLinearDelay(')) {
-      throw new Error('always-retry 补丁缺少包装函数；未做修改');
-    }
+    if (text.split(MARKER).length !== 2) return { state: 'unknown', version, reason: 'always-retry 标记出现多次' };
+    if (!normalizeEol(text).includes(helperSource())) return { state: 'unknown', version, reason: '补丁内容与当前源码不一致（脚本已更新）' };
+    if (matches(text, WRAPPER_SIGNATURE).length !== 1) return { state: 'unknown', version, reason: '缺少重试判定包装或包装不唯一' };
+    if (matches(text, DELAY_SIGNATURE).length !== 1) return { state: 'unknown', version, reason: '缺少线性退避包装或包装不唯一（脚本已更新）' };
     return { state: 'patched', version };
   }
-  if (text.includes('__zcodeAutoResumeNativeRetryDecision') || text.includes('__zcodeAutoResumeLinearDelay')) {
-    throw new Error('发现未知版本的 always-retry 注入代码；未做修改');
-  }
-  const decision = definitionAt(text, uniqueMatch(text, DECISION_SIGNATURE, '重试判定函数'));
-  const backoff = definitionAt(text, uniqueMatch(text, BACKOFF_SIGNATURE, '退避函数'));
-  return { state: 'original', version, decision, backoff };
+  if (text.includes('__zcodeAutoResumeNativeRetryDecision')) return { state: 'unknown', version, reason: '发现未知版本的注入代码' };
+  const decisions = matches(text, DECISION_SIGNATURE);
+  if (decisions.length !== 1) return { state: 'unknown', version, reason: `重试判定锚点命中 ${decisions.length} 处` };
+  const backoffs = matches(text, BACKOFF_SIGNATURE);
+  if (backoffs.length !== 1) return { state: 'unknown', version, reason: `退避锚点命中 ${backoffs.length} 处` };
+  return {
+    state: 'original', version,
+    decision: definitionAt(text, decisions[0]),
+    backoff: definitionAt(text, backoffs[0]),
+  };
+}
+
+/** 兼容旧接口：异常状态直接抛错。 */
+export function inspectBundle(text, version) {
+  const status = probeBundle(text, version);
+  if (status.state === 'unknown' || status.state === 'unsupported') throw new Error(status.reason + '；未做修改');
+  return status;
+}
+
+function retryAfterHelper(backoff) {
+  const third = backoff.args[2];
+  const pattern = new RegExp(`return ([A-Za-z_$][\\w$]*)\\(([A-Za-z_$][\\w$]*),([A-Za-z_$][\\w$]*)\\)\\?`);
+  const match = pattern.exec(backoff.text);
+  if (!match || match[2] !== third) throw new Error('退避函数里找不到 retry-after 校验调用；未做修改');
+  return match[1];
 }
 
 export function patchBundle(text, version) {
-  const status = inspectBundle(text, version);
-  if (status.state === 'patched') return { text, status, changes: 0, helper: null };
+  const status = probeBundle(text, version);
+  if (status.state === 'patched') return { text, status, changes: 0 };
+  if (status.state !== 'original') throw new Error((status.reason || status.state) + '；未做修改');
   const { decision, backoff } = status;
   const helper = helperSource();
-  const wrapper = `function ${decision.name}(${decision.args.join(',')})`
-    + `{return __zcodeAutoResumeNativeRetryDecision(${decision.args.join(',')})`
-    + `||__zcodeAutoResumeForcedRetry(${decision.args.join(',')})}`
+  const args = decision.args.join(',');
+  const wrapper = `function ${decision.name}(${args})`
+    + `{return __zcodeAutoResumeNativeRetryDecision(${args})`
+    + `||__zcodeAutoResumeForcedRetry(${args})}`
     + `function __zcodeAutoResumeNativeRetryDecision${decision.text.slice(`function ${decision.name}`.length)}`;
+  const validate = retryAfterHelper(backoff);
+  const [, b2, b3] = backoff.args;
   const delay = `function ${backoff.name}(${backoff.args.join(',')})`
-    + `{let __zcodeAutoResumeDelay=__zcodeAutoResumeLinearDelay(${backoff.args[1]});`
-    + `return zPa(${backoff.args[2]},__zcodeAutoResumeDelay)?${backoff.args[2]}:__zcodeAutoResumeDelay}`;
+    + `{let __zcodeAutoResumeDelay=__zcodeAutoResumeLinearDelay(${b2});`
+    + `return ${validate}(${b3},__zcodeAutoResumeDelay)?${b3}:__zcodeAutoResumeDelay}`;
   const edits = [
     { start: backoff.start, end: backoff.end, replacement: delay },
     { start: decision.start, end: decision.end, replacement: helper + wrapper },
   ].sort((left, right) => right.start - left.start);
   let patched = text;
   for (const edit of edits) patched = patched.slice(0, edit.start) + edit.replacement + patched.slice(edit.end);
-  const after = inspectBundle(patched, version);
+  const after = probeBundle(patched, version);
   if (after.state !== 'patched') throw new Error('always-retry 补丁结果校验失败；未做修改');
   return { text: patched, status: after, changes: edits.length, helper };
 }
 
-function locate() {
+export function locateBundle() {
   if (process.env.ZCODE_CJS_PATH) {
     if (!fs.existsSync(process.env.ZCODE_CJS_PATH)) throw new Error('ZCODE_CJS_PATH 指定的文件不存在；未做修改');
     return path.resolve(process.env.ZCODE_CJS_PATH);
@@ -129,13 +159,14 @@ function locate() {
   const candidates = [local.zcodeCjs,
     path.join(process.env.ProgramFiles || 'C:/Program Files', 'ZCode', 'resources', 'glm', 'zcode.cjs'),
     path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs'),
+    'F:/AdobeAll/ZCode/resources/glm/zcode.cjs',
   ].filter(Boolean);
   const file = candidates.find(candidate => fs.existsSync(candidate));
   if (!file) throw new Error('未找到 zcode.cjs；用 ZCODE_CJS_PATH 或 scripts/.local-paths.json 指定路径');
   return path.resolve(file);
 }
 
-function readVersion(file) {
+export function readVersion(file) {
   const result = spawnSync(process.execPath, [file, '--version'], {
     encoding: 'utf8', timeout: 20000, maxBuffer: 16384,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
@@ -145,7 +176,7 @@ function readVersion(file) {
   return version;
 }
 
-function atomicWrite(file, bytes, mode) {
+export function atomicWrite(file, bytes, mode) {
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(temp, bytes, { flag: 'wx', mode });
@@ -155,12 +186,12 @@ function atomicWrite(file, bytes, mode) {
   }
 }
 
-function withLock(file, action) {
-  const lock = `${file}.always-retry.lock`;
+export function withLock(file, name, action) {
+  const lock = `${file}.${name}.lock`;
   let fd;
   try { fd = fs.openSync(lock, 'wx'); }
   catch (error) {
-    if (error.code === 'EEXIST') throw new Error('另一个补丁操作正在运行，或存在遗留锁；确认没有补丁进程后删除 .always-retry.lock 再试');
+    if (error.code === 'EEXIST') throw new Error(`另一个补丁操作正在运行，或存在遗留锁；确认后删除 ${path.basename(lock)} 再试`);
     throw error;
   }
   try {
@@ -172,51 +203,59 @@ function withLock(file, action) {
   }
 }
 
-function apply(file, manifestPath) {
+/** 返回 'applied' | 'already'；默认不打印，便于 hook 复用。 */
+export function applyPatch({ file = locateBundle(), quiet = true } = {}) {
   const bytes = fs.readFileSync(file);
   const hash = digest(bytes);
   const version = readVersion(file);
   const result = patchBundle(bytes.toString('utf8'), version);
-  if (result.changes === 0) { console.log('always-retry 补丁已存在，无需重复应用'); return; }
+  if (result.changes === 0) {
+    if (!quiet) console.log('always-retry 补丁已存在，无需重复应用');
+    return 'already';
+  }
   new vm.Script(result.text, { filename: 'zcode.cjs' });
   const backup = `${file}.always-retry-${version}-${hash.slice(0, 12)}.bak`;
   if (fs.existsSync(backup)) {
     if (digest(fs.readFileSync(backup)) !== hash) throw new Error('已有备份内容不匹配；未做修改');
   } else fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
   const manifest = { version, backup: path.basename(backup), originalHash: hash, patchedHash: digest(result.text), marker: MARKER };
-  atomicWrite(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  atomicWrite(`${file}.always-retry.json`, JSON.stringify(manifest, null, 2) + '\n');
   if (digest(fs.readFileSync(file)) !== hash) throw new Error('客户端文件在操作期间变化；未做修改');
   atomicWrite(file, result.text, fs.statSync(file).mode);
-  console.log('已应用 always-retry：模型请求失败后按 5/10/15/…/50 秒线性退避重试，最多 10 次（沿用同一 provider / model / 账号）。');
-  console.log('完全退出 ZCode（含托盘）后重新打开；正在运行的会话不受影响，也不会重放已执行的工具。');
+  if (!quiet) {
+    console.log('已应用 always-retry：模型请求失败后按 5/10/15/…/50 秒线性退避重试，最多 10 次（沿用同一 provider / model / 账号）。');
+    console.log('完全退出 ZCode（含托盘）后重新打开。');
+  }
+  return 'applied';
 }
 
-function revert(file, manifestPath) {
+export function revertPatch({ file = locateBundle(), quiet = true } = {}) {
+  const manifestPath = `${file}.always-retry.json`;
   const currentHash = digest(fs.readFileSync(file));
   if (!fs.existsSync(manifestPath)) throw new Error('没有 always-retry manifest；未做修改');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  if (manifest.marker !== MARKER || manifest.patchedHash !== currentHash) throw new Error('客户端文件已变化（可能升级）；拒绝用过期备份还原');
+  if (manifest.patchedHash !== currentHash) throw new Error('客户端文件已变化（可能升级）；拒绝用过期备份还原');
   if (path.basename(manifest.backup) !== manifest.backup) throw new Error('备份路径无效；未做修改');
   const original = fs.readFileSync(path.join(path.dirname(file), manifest.backup));
   if (digest(original) !== manifest.originalHash) throw new Error('备份校验失败；未做修改');
   atomicWrite(file, original, fs.statSync(file).mode);
-  console.log('已恢复 apply 前的 zcode.cjs；重启 ZCode 后生效。');
+  if (!quiet) console.log('已恢复 apply 前的 zcode.cjs；重启 ZCode 后生效。');
+  return 'reverted';
 }
 
 function main() {
   const command = process.argv[2] || 'status';
   if (!['status', 'apply', 'revert'].includes(command)) throw new Error('用法: node scripts/patch-always-retry.mjs status | apply | revert [--json]');
-  const file = locate();
-  const manifestPath = `${file}.always-retry.json`;
-  if (command === 'revert') return withLock(file, () => revert(file, manifestPath));
-  if (command === 'apply') return withLock(file, () => apply(file, manifestPath));
+  const file = locateBundle();
+  if (command === 'apply') return withLock(file, 'always-retry', () => applyPatch({ file, quiet: false }));
+  if (command === 'revert') return withLock(file, 'always-retry', () => revertPatch({ file, quiet: false }));
   const version = readVersion(file);
-  const status = inspectBundle(fs.readFileSync(file, 'utf8'), version);
+  const status = probeBundle(fs.readFileSync(file, 'utf8'), version);
   if (process.argv.includes('--json')) {
-    console.log(JSON.stringify({ version, file, state: status.state, marker: MARKER }));
+    console.log(JSON.stringify({ version, file, state: status.state, reason: status.reason, marker: MARKER }));
   } else {
     console.log(`ZCode ${version}: ${file}`);
-    console.log(`always-retry: ${status.state}（上游抖动强制重试，线性 5/10/15/…/50 秒，最多 10 次）`);
+    console.log(`always-retry: ${status.state}${status.reason ? `（${status.reason}）` : ''}（上游抖动强制重试，线性 5/10/15/…/50 秒，最多 10 次）`);
   }
 }
 

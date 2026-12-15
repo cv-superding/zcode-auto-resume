@@ -98,6 +98,8 @@ Install the plugin, then run `node scripts/patch-always-retry.mjs apply` and res
 
 To update, refresh the marketplace and update/reinstall using the supported client flow. **Source changes, cache changes, a running process loading the plugin, and successful recovery from a real failure are separate verification levels.** “Running” in `status` or green hook timing shows the control/hook path ran; it does not prove the model resubmitted work.
 
+The client **replaces `zcode.cjs` in place** (often keeping the same 0.18.4 version string), which silently wipes the patch. `hooks/heal-patch.mjs` runs on `SessionStart`: patched means silence, wiped means it re-applies both patches with the same scripts and tells you to fully restart ZCode; an unrecognized build only produces a message and never touches the file. Set `ZCODE_AUTO_RESUME_NO_PATCH_HEAL=1` to disable healing.
+
 A local copy must retain `.zcode-plugin/`, `commands/`, `hooks/` and the relative paths for `lib/child-retry.mjs` and `lib/child-hook.mjs`. Copying only the hook file will fail because its modules are missing. Do not overwrite plugin-data configuration or state when updating files.
 
 ## Control commands
@@ -259,7 +261,7 @@ The core of this release is [patch-always-retry.mjs](scripts/patch-always-retry.
 
 The second one is [patch-empty-response-retry.mjs](scripts/patch-empty-response-retry.mjs): upstreams occasionally end a stream "successfully" with zero content (`finishReason=other`, no text, no tool calls, no usage). That check runs after the stream is complete, outside the request retry loop, so the turn fails on the first attempt. The patch routes `empty_model_response` into the client's own `streamRecoveryRetryCount` channel and extends its delay table from five to ten steps (5/10/15/.../50 seconds).
 
-Both patchers normalize line endings before comparing the injected helper, so switching the working tree between CRLF and LF does not produce false "marker content mismatch" errors.
+Both patchers normalize line endings before comparing the injected helper, so switching the working tree between CRLF and LF does not produce false "marker content mismatch" errors. Their anchors match **code shape**, not minified symbol names: a repackaged 0.18.4 build renames everything (the 12/8 and 12/14 builds of the same version use `OOa`/`_le` vs `s2a`/`Mle`), so name-based anchors inevitably break. After patching, the wrapper bodies are re-verified, so a stale patch cannot masquerade as `patched`.
 
 Other patchers remain separate, explicitly executed tools: `patch-cron-terminal-retry.mjs` (restart a failed scheduled automation run with a new run ID, at most 10 times, only when the run is proven tool-free), `patch-retry-table.mjs` (31-step Start Plan table for 0.16.x/0.17.x), and the admission-retry patchers for 0.18.x. Each ships `status | apply | revert` with its own manifest and backup. A client upgrade overwrites these files: re-run `status` and `apply` after upgrading.
 

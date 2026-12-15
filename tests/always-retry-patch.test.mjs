@@ -101,6 +101,16 @@ test('policy helpers stay in sync with the embedded copies', () => {
   assert.equal(shouldForceRetry({ attempt: 1, maxAttempts: 11, failure: { reason: 'server_error' } }), true);
 });
 
+test('symbols renamed by a client rebuild do not break the structural anchors', () => {
+  const renamed = hostFixture()
+    .replaceAll('OOa', 's2a').replaceAll('_le', 'Mle').replaceAll('zPa', 'hMa')
+    .replaceAll('Wvt', 'Bbt').replaceAll('pSt', 'awt').replaceAll('EM', 'UM');
+  const patched = patchBundle(renamed, '0.18.4');
+  assert.equal(patched.changes, 2);
+  assert.match(patched.text, /function s2a\(e\)\{return __zcodeAutoResumeNativeRetryDecision\(e\)/);
+  assert.match(patched.text, /function Mle\(e,t,n\)\{let __zcodeAutoResumeDelay=__zcodeAutoResumeLinearDelay\(t\)/);
+});
+
 test('patcher refuses unknown versions and half-applied markers', () => {
   assert.throws(() => inspectBundle(hostFixture(), '0.18.3'), /不支持/);
   assert.throws(() => inspectBundle(`${hostFixture()}\n${MARKER}`, '0.18.4'), /残缺/);

@@ -95,16 +95,51 @@ node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 
 新增 `tests/always-retry-patch.test.mjs`（7 个用例）：补丁幂等、loop detected/upstream failed/协议异常强制重试、取消/上下文/鉴权/配额/模型不存在不重试、attempt 上限、线性退避与 retry-after、版本与残缺 marker 拒绝。
 
+### 2.7 客户端原地更新会冲掉补丁（2026-12-14/15，第二次“还是直接报错”的真因）
+
+现象：用户报 `loop detected ... (HTTP 400, request_loop_detected)`、`reason=unknown retryable=false` 依旧立刻停机，补丁“好像没生效”。
+
+真因：12/14 客户端原地更新，**版本号仍是 0.18.4，但 `zcode.cjs` 被整体替换**（16198741 字节，12/14 15:13），压缩后的所有符号名重命名：
+
+| 角色 | 12/8 构建 | 12/14 构建 |
+| --- | --- | --- |
+| 重试判定 | `OOa` | `s2a` |
+| 退避 | `_le` | `Mle` |
+| retry-after 校验 | `zPa` | `hMa` |
+| 空响应续跑判定 | `$pi` | `lhi` |
+| 续跑延迟表 | `jpi=[5e3…25e3]`（5 档） | `ihi=[1e3,2e3]`（2 档，被缩了） |
+
+按名字找锚点的旧脚本 `status` 直接报 0 处匹配，用户看到的就是“同版本却又不重试”。
+
+修复（两层）：
+
+1. **锚点改成代码形状**，与符号名无关：
+   - 判定：`function X(e){let Y=<classify>(e.error).providerErrorCode;return e.emittedRetryBoundaryEvent||!`
+   - 退避：`function X(e,t,n){let o=e.baseDelayMs*e.backoffFactor**Math.max(0,t-1)`
+   - 续跑：`function X(e){if(!(e.turnNumber<=0)&&<...>)return <table>[e.state.streamRecoveryRetryCount]}`
+   - 延迟表名从续跑判定里**动态捕获**，不写死。
+   - marker 升到 `always-retry:v2` / `empty-response-retry:v3`；打完后还要校验「包装函数体形状」唯一，防止脚本改了但 bundle 还是旧补丁的假 `patched`。
+2. **自愈钩子 `hooks/heal-patch.mjs`**：SessionStart 时探测，`patched` 静默；`original` 自动重打并提示「完全退出 ZCode 再打开」；结构不认识则只提示、不写文件；任何异常静默 `exit 0`。`ZCODE_AUTO_RESUME_NO_PATCH_HEAL=1` 关闭。它 import 插件缓存里的 `../scripts/*.mjs`，所以改完仓库要在**仓库根目录**重跑 `plugins install` 刷新缓存。
+
+验证（新 bundle，真实 CLI + 假上游）：
+
+| 场景 | 结果 |
+| --- | --- |
+| `--mode loop --retries 10` | 11 次请求，间隔 5.1/10.0/15.0/20.0/25.0/30.0/35.0/40.0/45.0/50.0 秒，总 286.3s，最后一次才 `turn.failed` |
+| 空响应模式 | 见 §2.5，22 次请求 / 331 秒 |
+| 单测 | 302 通过（新增结构锚点改名用例、heal 两个用例） |
+
 ## 3. 当前状态 / 未做
 
 | 项 | 状态 |
 | --- | --- |
-| 请求层 always-retry | 已 apply；已用真实 CLI + 假上游端到端验证 10 次重试 |
-| 空响应 empty-response | 已 apply（v2）；假上游实测 22 次请求 / 331 秒才最终失败 |
-| 插件缓存 | 已升到 `0.2.0`（`plugins install zcode-auto-resume@zcode-auto-resume-local`），hooks=5、skills=1、commands=1 |
+| 请求层 always-retry | 已 apply（v2 结构锚点）；真实 CLI + 假上游 11 次请求 / 286 秒验证通过 |
+| 空响应 empty-response | 已 apply（v3 结构锚点）；假上游实测 22 次请求 / 331 秒才最终失败 |
+| 自愈钩子 heal-patch | 已接入 SessionStart；模拟“更新冲掉补丁”后自动重打并提示重启（`tests/heal-patch.test.mjs`） |
+| 插件缓存 | 已升到 `0.2.1`（`plugins install zcode-auto-resume@zcode-auto-resume-local`） |
 | cron 补丁（app.asar） | 代码与测试已通过，**未对本机 app.asar 执行 apply**；风险高于收益，留作可选 |
-| 真实上游故障 | 假上游已证明路径成立；真实 `empty_model_response` 已自然复现一次，重启后观察是否还会立刻失败 |
-| GitHub push | `main` + `v0.2.0` 已推送；空响应补丁见后续提交 |
+| 真实上游故障 | 12/14 客户端原地更新把两个补丁静默冲掉，表现为“还是直接报错”；新锚点 + 自愈已修复 |
+| GitHub push | `main` + `v0.2.0` 已推送；结构锚点 / 自愈 / 空响应见后续提交与 `v0.2.1` |
 
 ## 4. 决策记录（血泪教训，别回退）
 
@@ -115,6 +150,8 @@ node --test tests/e2e/patched-artifact.test.mjs → 5 pass
 5. **插件目录安装会整目录复制**：`plugins install/update` 会把 `.git`、`tests`、zip 一起抄进 cache；安装后要清掉，否则每次更新都复制几百 MB。
 6. **`plugins update` 用相对路径 `.` 时会按 cwd 解析**：在 `resources/glm` 里执行会把 `zcode.cjs` 抄进插件缓存（已踩过一次，已清理）。必须在仓库根目录执行，或直接用 `plugins install <name>@<marketplace>`。
 7. **子代理失败不是 Stop 钩子能兜住的**：Stop 只在回合结束时触发；子代理失败是工具结果，必须靠请求层补丁或 PostToolUseFailure 提示协议。截图 2 就是后者没生效（旧缓存版本）。
+8. **不要在补丁里依赖压缩符号名**：0.18.4 这一个版本号下已经出现过至少两次不同构建（12/8、12/14），符号全换。锚点只能是代码形状 + 动态捕获 helper 名，改完必须用真实 bundle 跑 `status` 与 e2e。
+9. **客户端更新是静默的**：它不会提示“补丁失效”，只会表现为“又立刻报错了”。所以必须有 SessionStart 自愈，否则每次更新都要人工重打。
 
 ## 5. 本机操作速查
 
@@ -130,8 +167,9 @@ node scripts/patch-empty-response-retry.mjs status   # 空响应续跑（本机�
 node scripts/patch-empty-response-retry.mjs apply
 node scripts/patch-empty-response-retry.mjs revert
 
-node --test tests/*.test.mjs                   # 299 通过
+node --test tests/*.test.mjs                   # 302 通过
 node --test tests/e2e/patched-artifact.test.mjs # 对已打补丁的客户端做逻辑回归
+node hooks/heal-patch.mjs                      # 手动触发自愈（补丁齐了会静默无输出）
 
 # 端到端（会启动本地假上游和一个隔离的 CLI 进程；约 4.6 分钟 / 默认 10 次重试）
 node tests/e2e/run-e2e.mjs                    # loop detected：期望 11 次请求、线性退避
@@ -145,7 +183,7 @@ node tests/e2e/run-e2e.mjs --mode context     # 上下文超限：期望只请�
 node "F:\AdobeAll\ZCode\resources\glm\zcode.cjs" plugins install "zcode-auto-resume@zcode-auto-resume-local"
 ```
 
-客户端升级后：`zcode.cjs` 被覆盖 → `status` 回到 `original` → 重新 `apply`；插件缓存的版本目录也会变，重装一次插件即可。
+客户端升级后：`zcode.cjs` 被覆盖 → `status` 回到 `original` → SessionStart 自愈会自动重打（也可以手工 `apply`）；插件缓存的版本目录也会变，重装一次插件即可。
 
 ## 6. 提交与发布
 

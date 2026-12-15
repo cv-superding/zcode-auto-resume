@@ -26,9 +26,11 @@ test('原始 bundle 被打上 10 档续跑补丁且幂等', () => {
 });
 
 test('锚点不唯一或版本不支持时拒绝修改', () => {
+  assert.equal(inspectBundle(SAMPLE.replace('$pi(e)', '$pj(e)'), '0.18.4').state, 'original');
   assert.throws(() => inspectBundle(SAMPLE + SAMPLE, '0.18.4'), /唯一/);
   assert.throws(() => inspectBundle(SAMPLE, '0.18.3'), /不支持/);
-  assert.throws(() => patchBundle(SAMPLE.replace('$pi(e)', '$pj(e)'), '0.18.4'), /唯一/);
+  const broken = SAMPLE.replace('e.turnNumber<=0', 'e.turnCount<=0');
+  assert.throws(() => patchBundle(broken, '0.18.4'), /唯一/);
 });
 
 test('空响应判定覆盖 context.reason、message 与嵌套 cause', () => {

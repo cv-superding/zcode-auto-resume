@@ -109,10 +109,12 @@ node scripts/patch-always-retry.mjs revert   # 用备份精确还原
 - 打补丁前用 `vm.Script` 整包编译校验，失败不落盘；备份与 manifest 记录了原始/补丁哈希。
 - **完全退出 ZCode（含托盘）后重新打开才生效**；正在运行的会话不受影响，补丁不会重放已执行的工具。
 - 明确不重试：用户取消/中止、上下文超限、鉴权失败、余额/配额/计费、模型不存在。这些重试也不会成功。
+- 锚点只看**代码形状**，不看压缩后的符号名：客户端同版本重新打包会整体重命名（0.18.4 的 12/8 与 12/14 构建就是两套名字），按名字找必然失效。
+- 打完后还会校验包装函数体形状唯一，避免脚本更新了、bundle 里还是旧补丁的假 `patched`。
 
 更新时先刷新 marketplace 并按客户端支持的方式更新或重新安装。**源码更新、插件缓存更新、运行进程重新加载、真实失败恢复是不同层级的验证。** `status` 显示运行中或出现绿色钩子耗时，只证明控制/钩子路径执行，不证明模型已经重发。
 
-客户端升级会覆盖 `zcode.cjs`，补丁随之失效；升级后重新执行 `status`，显示 `original` 就再 `apply` 一次。
+客户端会**原地替换** `zcode.cjs`（版本号可能仍是 0.18.4），补丁随之静默消失。插件装了 `hooks/heal-patch.mjs`：SessionStart 时探测，补丁在就静默，被冲掉就用同一套脚本自动重打并提示「完全退出 ZCode 再打开」；结构认不出来只提示、不改文件。`ZCODE_AUTO_RESUME_NO_PATCH_HEAL=1` 可关闭自愈。
 
 本地复制必须保留 `.zcode-plugin/`、`commands/`、`hooks/` 和 `lib/child-retry.mjs`、`lib/child-hook.mjs` 的相对位置。仅复制一个 hook 文件会因缺少模块而失效。不要覆盖插件数据目录中的配置与状态。
 
@@ -280,7 +282,9 @@ git diff --check
 
 第二处是 [patch-empty-response-retry.mjs](scripts/patch-empty-response-retry.mjs)：上游有时会「正常结束但零内容」（`finishReason=other`、文本/工具/token 全为 0），这条错误在流结束后才校验，落在请求重试循环之外，默认一次就整轮失败。补丁把 `empty_model_response` 接入客户端自带的 `streamRecoveryRetryCount` 续跑通道，并把延迟表从 5 档扩到 10 档（5/10/15/…/50 秒）。
 
-`status` / `apply` / `revert` 都会先做版本与锚点校验：只对 **0.18.4**、且锚点唯一的 bundle 动手；任何不一致（版本变了、已被别的补丁改过、marker 残缺）都直接拒绝，不写盘。helper 比对按统一换行处理，仓库在 CRLF/LF 之间切换不会误判。
+`status` / `apply` / `revert` 都会先做版本与锚点校验：只对 **0.18.4**、且锚点唯一的 bundle 动手；任何不一致（版本变了、已被别的补丁改过、marker 残缺）都直接拒绝，不写盘。helper 比对按统一换行处理，仓库在 CRLF/LF 之间切换不会误判。锚点是结构正则而不是符号名，`s2a`/`Mle` 这类重建后的新名字同样能命中。
+
+[hooks/heal-patch.mjs](hooks/heal-patch.mjs) 负责把上面两处补丁在会话开始时自动补回来：读取当前 bundle → 探测 → 缺失就 `apply` → 输出一句「已自动重打，重启生效」。它复用脚本导出的 `probeBundle` / `applyPatch` / `withLock`，失败静默退出，不会阻塞会话。
 
 仓库另外保留若干独立补丁脚本，都需要显式执行，不属于插件安装步骤：
 
