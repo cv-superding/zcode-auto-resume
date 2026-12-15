@@ -38,28 +38,56 @@ function functionAt(text, name) {
   return text.slice(start, functionBodyEnd(text, text.indexOf('{', start)));
 }
 
+function enclosingFunction(text, index, label) {
+  const start = text.lastIndexOf('function ', index);
+  assert.ok(start >= 0, `无法定位 ${label} 所在函数`);
+  return text.slice(start, functionBodyEnd(text, text.indexOf('{', start)));
+}
+
+function nameOf(source) {
+  const match = /^function\s+([A-Za-z_$][\w$]*)/.exec(source);
+  assert.ok(match, '函数名解析失败');
+  return match[1];
+}
+
+function pick(pattern, source, label) {
+  const match = pattern.exec(source);
+  assert.ok(match, `无法定位 ${label}`);
+  return match[1];
+}
+
 function loadPatchedRuntime() {
   const file = locateBundle();
   const text = fs.readFileSync(file, 'utf8');
   assert.ok(text.includes(MARKER), '客户端补丁未应用：先运行 node scripts/patch-always-retry.mjs apply');
   const helper = text.slice(text.indexOf(MARKER), text.indexOf(END_MARKER) + END_MARKER.length);
+  // 符号名每次重建都会变，一律从补丁后的代码里现取。
+  const wrapper = enclosingFunction(text, text.indexOf('return __zcodeAutoResumeNativeRetryDecision('), 'retry wrapper');
+  const wrapperName = nameOf(wrapper);
+  const delay = enclosingFunction(text, text.indexOf('let __zcodeAutoResumeDelay=__zcodeAutoResumeLinearDelay('), 'linear delay');
+  const delayName = nameOf(delay);
+  const native = functionAt(text, '__zcodeAutoResumeNativeRetryDecision');
+  const classify = pick(/let \w+=([A-Za-z_$][\w$]*)\(\w+\.error\)\.providerErrorCode/, native, 'error classifier');
+  const budget = pick(/\|!\s*([A-Za-z_$][\w$]*)\(\w+\.retryBudget/, native, 'retry budget guard');
+  const reasons = pick(/reason===([A-Za-z_$][\w$]*)\.Cancelled/, native, 'cancel enum');
+  const classifyFailure = pick(/:([A-Za-z_$][\w$]*)\(\w+\.failure,\w+\.retryBudget/, native, 'failure classifier');
+  const bodyPhase = pick(/([A-Za-z_$][\w$]*)\(\w+\.error,\w+\.httpResponseStatus\)/, native, 'body phase check');
+  const retryAfter = pick(/return ([A-Za-z_$][\w$]*)\(\w+,\w+\)\?/, delay, 'retry-after helper');
   const source = [
-    'const gs={Cancelled:"cancelled"};',
-    'const EM=()=>({});',
-    'const MOa=()=>false;',
+    `const ${reasons}={Cancelled:"cancelled"};`,
+    `const ${classify}=()=>({});`,
+    `const ${bodyPhase}=()=>false;`,
     'let nativeDecision=false;',
-    'const pSt=()=>nativeDecision;',
-    'function Wvt(e,t,n){return e===0||t<n}',
-    'function Vvt(e,t,n){return e===0||t<=n}',
-    'const uPn=300000;',
-    'function zPa(e,t){return e!==undefined&&Number.isFinite(e)&&e>=0&&(e<=uPn||e<t)}',
+    `const ${classifyFailure}=()=>nativeDecision;`,
+    `function ${budget}(e,t,n){return e===0||t<n}`,
+    `function ${retryAfter}(e,t){return e!==undefined&&Number.isFinite(e)&&e>=0&&(e<=300000||e<t)}`,
     helper,
-    functionAt(text, '__zcodeAutoResumeNativeRetryDecision'),
-    functionAt(text, 'OOa'),
-    functionAt(text, '_le'),
+    native,
+    wrapper,
+    delay,
     'function setNative(v){nativeDecision=v}',
-    'function decide(attempt,maxAttempts,failure,extra){return OOa({attempt,maxAttempts,failure,emittedRetryBoundaryEvent:extra?.emittedRetryBoundaryEvent===true,retryBudget:0})}',
-    '({decide,setNative,delay:(attempt)=>_le({baseDelayMs:2000,backoffFactor:2},attempt,undefined),Vvt})',
+    `function decide(attempt,maxAttempts,failure,extra){return ${wrapperName}({attempt,maxAttempts,failure,emittedRetryBoundaryEvent:extra?.emittedRetryBoundaryEvent===true,retryBudget:0})}`,
+    `({decide,setNative,delay:(attempt)=>${delayName}({baseDelayMs:2000,backoffFactor:2},attempt,undefined),retryAfter:${retryAfter}})`,
   ].join('\n');
   return vm.runInNewContext(source, {}, { filename: 'zcode.cjs#patched' });
 }
